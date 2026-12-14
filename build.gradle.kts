@@ -90,8 +90,8 @@ dependencies {
     minecraft("net.minecraftforge:forge:${property("minecraft_version")}-${property("forge_version")}")
     compileOnly(fg.deobf("curse.maven:architectury-api-419699:5137938"))
     // Display-only public API; optional provider is not bundled in the runtime JAR.
-    compileOnly(fg.deobf("curse.maven:pneumaticcraft-repressurized-281849:7307654"))
-    testImplementation(fg.deobf("curse.maven:pneumaticcraft-repressurized-281849:7307654"))
+    compileOnly(fg.deobf("curse.maven:pneumaticcraft-repressurized-281849:8411196"))
+    testImplementation(fg.deobf("curse.maven:pneumaticcraft-repressurized-281849:8411196"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
 }
 
@@ -145,12 +145,12 @@ if (!withTestSupport) {
 }
 if (withTestSupport) dependencies {
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:untamed-wilds-au-naturel-1399279:7441092"))
-    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:the-deep-void-982999:8507128"))
-    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:starcatcher-1357603:7582886"))
+    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:the-deep-void-982999:10193940"))
+    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:starcatcher-1357603:10265816"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("com.simibubi.create:create-1.20.1:6.0.8-291:slim"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("net.createmod.ponder:Ponder-Forge-1.20.1:1.0.92"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("com.tterrag.registrate:Registrate:MC1.20-1.3.3"))
-    add(testSupport.compileOnlyConfigurationName, fg.deobf("maven.modrinth:F1gm4RsH:2.2.12"))
+    add(testSupport.compileOnlyConfigurationName, fg.deobf("maven.modrinth:F1gm4RsH:2.2.13"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:explosion-overhaul-a-new-level-of-destruction-1296203:7659431"))
     add(testSupport.compileOnlyConfigurationName, "org.jetbrains.kotlin:kotlin-stdlib:2.0.0")
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:curios-309927:6418456"))
@@ -159,10 +159,10 @@ if (withTestSupport) dependencies {
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:complicated-bees-1100137:8277762"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:emi-580555:8081375"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:lootr-361276:7263076"))
-    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:sophisticated-backpacks-422301:7916619"))
-    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:sophisticated-core-618298:7916595"))
+    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:sophisticated-backpacks-422301:10219307"))
+    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:sophisticated-core-618298:10158083"))
     add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:oculus-581495:6020952"))
-    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:dynamic-trees-252818:7502488"))
+    add(testSupport.compileOnlyConfigurationName, fg.deobf("curse.maven:dynamic-trees-252818:8227003"))
     fixtureProviders.forEach { provider ->
         add(testSupport.compileOnlyConfigurationName,
             fg.deobf("bettercontent.fixture.${provider.identity}:${provider.repository}:${provider.version}"))

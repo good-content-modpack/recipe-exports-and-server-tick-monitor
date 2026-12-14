@@ -1,7 +1,7 @@
 package com.bettercontent.runtimetestsupport;
 
-import net.mcreator.thedeepvoid.configuration.DeepVoidConfigConfiguration;
-import net.mcreator.thedeepvoid.network.TheDeepVoidModVariables;
+import net.sombrius.thedeepvoid.configuration.DeepVoidConfigConfiguration;
+import net.sombrius.thedeepvoid.network.TheDeepVoidModVariables;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;

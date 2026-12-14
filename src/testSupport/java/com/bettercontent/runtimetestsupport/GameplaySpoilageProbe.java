@@ -1,10 +1,10 @@
 package com.bettercontent.runtimetestsupport;
 
-import com.wdiscute.starcatcher.bob.FishingBobEntity;
-import com.wdiscute.starcatcher.io.ModDataComponents;
-import com.wdiscute.starcatcher.io.SingleStackContainer;
-import com.wdiscute.starcatcher.rod.FishingRodMenu;
-import com.wdiscute.starcatcher.storage.FishProperties;
+import com.wdiscute.starcatcher.bobentity.FishingBobEntity;
+import com.wdiscute.starcatcher.blocks.tacklebox.TackleBoxContainer;
+import com.wdiscute.starcatcher.blocks.tacklebox.TackleBoxMenu;
+import com.wdiscute.starcatcher.registry.tackleskin.BaseTackleSkin;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
@@ -36,31 +36,39 @@ public final class GameplaySpoilageProbe {
         Item meat = item("better_industrial_heat:spoiled_meat");
         require(ComposterBlock.COMPOSTABLES.containsKey(produce) && ComposterBlock.COMPOSTABLES.getFloat(produce) == .65f,
                 "production common-setup compost registration missing");
-        require(ModDataComponents.getDefaults().containsKey(meat)
-                && java.util.List.of(com.wdiscute.starcatcher.registry.custom.catchmodifiers.ModCatchModifiers.DECREASES_LURE_TIME.getFirst())
-                .equals(ModDataComponents.get(new ItemStack(meat), ModDataComponents.CATCH_MODIFIERS)), "production basic bait defaults missing");
-        require(!FishProperties.BaitRestrictions.LEGENDARY_BAIT.correctBait().contains(ForgeRegistries.ITEMS.getKey(meat))
-                && !FishProperties.BaitRestrictions.LUSH_BAIT.correctBait().contains(ForgeRegistries.ITEMS.getKey(meat)), "not specialist bait");
+        Item worm = item("starcatcher:worm");
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("schema", "bc.gameplay_spoilage.v1"); out.put("action", action);
+        out.put("schema", "bc.gameplay_spoilage.v2"); out.put("action", action);
         out.put("fixture_origin", "authored_items_and_public_timing_fields_native_operations");
         out.put("produce", "better_industrial_heat:spoiled_produce"); out.put("meat", "better_industrial_heat:spoiled_meat");
         out.put("compost_chance", ComposterBlock.COMPOSTABLES.getFloat(produce));
-        out.put("production_bait_defaults", true); out.put("specialist_bait", false);
+        out.put("bait", "starcatcher:worm");
         player.closeContainer();
         Item rodItem = item("starcatcher:humble_rod");
         ItemStack held = player.getMainHandItem();
-        require(held.isEmpty() || held.is(rodItem), "refusing to replace nonfixture held item");
+        Item tackleBox = item("starcatcher:tackle_box");
+        require(held.isEmpty() || held.is(rodItem) || (held.is(tackleBox) && !held.hasTag()), "refusing to replace nonfixture held item");
         ItemStack rod = new ItemStack(rodItem);
         player.setItemInHand(InteractionHand.MAIN_HAND, rod);
-        FishingRodMenu menu = new FishingRodMenu(0, player.getInventory(), rod);
-        require(menu.getSlot(37).mayPlace(new ItemStack(meat)), "native bait slot admission missing");
-        menu.getSlot(37).set(new ItemStack(meat, 3)); menu.removed(player);
-        require(ModDataComponents.get(rod, ModDataComponents.BAIT).stack().getCount() == 3, "native menu persistence missing");
-        out.put("persisted_bait_count", 3); out.put("bait_slot", 37);
+        var menu = new TackleBoxMenu(0, player.getInventory(), new TackleBoxContainer() {
+            @Override public boolean stillValid(Player viewer) { return viewer == player; }
+            @Override public void setChanged() {}
+        });
+        var slotRod = menu.getSlot(TackleBoxContainer.ROD_SLOT);
+        require(slotRod.mayPlace(rod), "rod slot admission missing");
+        slotRod.set(rod);
+        var bait = menu.getSlot(TackleBoxContainer.BAIT_SLOT);
+        require(!bait.mayPlace(new ItemStack(meat)), "retired meat bait bridge is active");
+        require(bait.mayPlace(new ItemStack(worm)), "native bait slot admission missing");
+        bait.set(new ItemStack(worm, 3));
+        menu.update();
+        menu.onPlaceRod(rod.copy());
+        require(bait.getItem().is(worm) && bait.getItem().getCount() == 3, "native menu persistence missing");
+        out.put("persisted_bait_count", 3); out.put("bait_slot", TackleBoxContainer.BAIT_SLOT);
+        out.put("spoiled_meat_accepted", false);
         if (action.equals("spoilage")) {
             exerciseCompost(player, produce, out);
-            exerciseBobber(player, rod, out);
+            exerciseBobber(player, rod, menu, out);
         } else {
             var handler = CuriosApi.getCuriosInventory(player).resolve().orElseThrow();
             var slot = handler.getStacksHandler("better_backpack").orElseThrow();
@@ -82,18 +90,16 @@ public final class GameplaySpoilageProbe {
             require(equipped == action.equals("rod-equipped"), "native equipment state mismatch");
             out.put("backpack_equipped", equipped); out.put("equipment_origin", "authored_fixture_native_curios_handler");
             out.put("equipment_slot", "better_backpack[0]");
-            // Send authored held-item state before the native open packet/client constructor.
+            // 5.x edits the rod inside a tackle box, not by crouch-using the rod.
+            player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(tackleBox));
             player.inventoryMenu.broadcastChanges();
-            // The native item use branch opens the real MenuProvider and sends vanilla menu packets.
-            boolean shifted = player.isShiftKeyDown();
-            var pose = player.getPose();
-            try {
-                player.setShiftKeyDown(true);
-                // Native Entity.isCrouching reads pose, not the shift flag before the next tick.
-                player.setPose(net.minecraft.world.entity.Pose.CROUCHING);
-                rodItem.use(player.level(), player, InteractionHand.MAIN_HAND);
-            } finally { player.setShiftKeyDown(shifted); player.setPose(pose); }
-            require(player.containerMenu instanceof FishingRodMenu, "native rod menu did not open");
+            tackleBox.use(player.level(), player, InteractionHand.MAIN_HAND);
+            require(player.containerMenu instanceof TackleBoxMenu, "native tackle box did not open");
+            var opened = (TackleBoxMenu) player.containerMenu;
+            opened.getSlot(TackleBoxContainer.ROD_SLOT).set(rod);
+            opened.onPlaceRod(rod);
+            var loaded = opened.getSlot(TackleBoxContainer.BAIT_SLOT).getItem();
+            require(loaded.is(worm) && loaded.getCount() == 3, "attached bait absent in opened menu");
             out.put("menu_class", player.containerMenu.getClass().getName());
             out.put("menu_id", player.containerMenu.containerId);
             out.put("human_pointer_verdict", "NOT_PERFORMED");
@@ -123,25 +129,36 @@ public final class GameplaySpoilageProbe {
         } finally { level.setBlockAndUpdate(pos, original); }
     }
 
-    private static void exerciseBobber(ServerPlayer player, ItemStack rod, Map<String, Object> out) {
+    private static void exerciseBobber(ServerPlayer player, ItemStack rod, TackleBoxMenu menu, Map<String, Object> out) {
         var level = player.serverLevel(); BlockPos pos = player.blockPosition().offset(6, 0, 5);
         var lower = level.getBlockState(pos); var upper = level.getBlockState(pos.above());
         require(level.getBlockEntity(pos) == null && level.getBlockEntity(pos.above()) == null, "refusing to replace block entities");
-        ItemStack emptyRod = rod.copy(); ModDataComponents.set(emptyRod, ModDataComponents.BAIT, new SingleStackContainer(ItemStack.EMPTY));
-        var empty = new FishingBobEntity(level, player, emptyRod); var bob = new FishingBobEntity(level, player, rod);
+        // Modifiers come from the held equipment, even for a directly constructed bobber.
+        var emptyRod = new ItemStack(rod.getItem());
+        player.setItemInHand(InteractionHand.MAIN_HAND, emptyRod);
+        FishingBobEntity empty;
+        try {
+            empty = new FishingBobEntity(level, player, emptyRod, new BaseTackleSkin());
+        } finally {
+            player.setItemInHand(InteractionHand.MAIN_HAND, rod);
+        }
+        var bob = new FishingBobEntity(level, player, rod, new BaseTackleSkin());
+        var bait = menu.getSlot(TackleBoxContainer.BAIT_SLOT);
         try {
             require(bob.minTicksToFish < empty.minTicksToFish && bob.maxTicksToFish < empty.maxTicksToFish, "native lure benefit missing");
             out.put("bait_min_ticks", bob.minTicksToFish); out.put("bait_max_ticks", bob.maxTicksToFish);
             out.put("empty_min_ticks", empty.minTicksToFish); out.put("empty_max_ticks", empty.maxTicksToFish);
             level.setBlockAndUpdate(pos, Blocks.WATER.defaultBlockState()); level.setBlockAndUpdate(pos.above(), Blocks.WATER.defaultBlockState());
             bob.setPos(pos.getX() + .5, pos.getY() + 1.5, pos.getZ() + .5); bob.setDeltaMovement(Vec3.ZERO);
-            bob.minTicksToFish = 0; bob.maxTicksToFish = 0; bob.ticksInFluid = 0; bob.chanceToFishEachTick = 1;
+            bob.biteTick = 1; bob.ticksInFluid = 0;
             bob.tick(); require(bob.ticksInFluid == 0, "native fluid contact failed");
-            bob.tick(); require(bob.getEntityData().get(FishingBobEntity.STATE) == 2 && bob.ticksInFluid == 1, "native bite transition failed");
-            require(ModDataComponents.get(rod, ModDataComponents.BAIT).stack().getCount() == 3, "premature bait consumption");
-            bob.timeBiting = 80; bob.tick();
-            require(bob.getEntityData().get(FishingBobEntity.STATE) == 3 && bob.timeBiting == 81, "native timeout transition failed");
-            require(ModDataComponents.get(rod, ModDataComponents.BAIT).stack().getCount() == 2, "native consumption not exactly one");
+            bob.tick(); require(bob.getEntityData().get(FishingBobEntity.BITING) && bob.ticksInFluid == 1, "native bite transition failed");
+            menu.onPlaceRod(rod.copy());
+            require(bait.getItem().getCount() == 3, "premature bait consumption");
+            bob.timeBiting = bob.nibble; bob.tick();
+            require(bob.isRemoved() && bob.timeBiting == bob.nibble + 1, "native timeout transition failed");
+            menu.onPlaceRod(rod.copy());
+            require(bait.getItem().is(item("starcatcher:worm")) && bait.getItem().getCount() == 2, "native consumption not exactly one");
             out.put("native_states", java.util.List.of("FLYING", "BOBBING", "BITING", "MISSED_BITE"));
             out.put("bait_before_timeout", 3); out.put("bait_after_timeout", 2); out.put("bobber_origin", "real_native_entity_public_tick_not_world_elapsed_fishing");
         } finally {

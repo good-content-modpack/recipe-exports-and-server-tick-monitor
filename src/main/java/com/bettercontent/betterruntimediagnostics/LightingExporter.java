@@ -31,7 +31,7 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 
 final class LightingExporter {
-    private static final String DYNAMIC_LIGHTS_MOD = "sodiumdynamiclights";
+    private static final String DYNAMIC_LIGHTS_MOD = "sodium_dynamic_lights";
     private static final String DYNAMIC_LIGHTS_PATH = "/dynamiclights/item/";
 
     private LightingExporter() {}
