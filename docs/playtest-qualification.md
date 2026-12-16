@@ -2,6 +2,10 @@
 
 Authoring inventory, **not an execution receipt**. No tests or native sessions were run for this document. This repository's principal shipped promise is bounded, opt-in `BC_PLAYTEST schema=bc.playtest.v1` diagnostic output and explicit source identity from its **own** mod metadata, alongside operator-triggered export/snapshot and Debug-world observation. Diagnostic output must not affect gameplay or claim native multiplayer success by itself.
 
+## Read-only tick monitor transferred from Exploration Load Control
+
+The permission-level-2 command `/better_exploration_load_control performance_status` and `better_exploration_load_control-common.toml` keep their original names. Check diagnostics under pressure, recovery and shutdown, with and without DH. `wouldPause` describes the old policy, not DH's current activity. The monitor must never set or clear a DH override. Verify distant generation separately with a normal client; the pack-session client disables it.
+
 ## Existing local coverage and invocation boundaries
 
 - `src/test/java/.../diagnostics/PlaytestLogContractTest.java`: pure sink/clock tests of disabled lazy detail, single status, burst/refill, summary suppression and cardinality, escaping/record length, focused TRACE lifetime, metadata origin and concurrent producer budget. `PlaytestLogQualificationTest.java` adds rollover without a false summary, duplicate status and malformed-event single-line checks. `ExportOutcomeTest`, `RuntimeSnapshotWriterTest`, `RecipeGraphExporterTest`, `CombatArmorCanonTest`, and `DimensionRegistryEvidenceTest` protect pure result/snapshot/export behavior. `FixtureClientInputTest`, `FreshWorldInputTest`, `VerifyWorldExitRequestTest`, `WhaleObservationTest` and `DiagnosticSupportBoundaryTest` cover narrow input/support boundaries. These are source-level checks, not evidence of a running pack or actual player joins.

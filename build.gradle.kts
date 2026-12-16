@@ -89,6 +89,7 @@ repositories {
 dependencies {
     minecraft("net.minecraftforge:forge:${property("minecraft_version")}-${property("forge_version")}")
     compileOnly(fg.deobf("curse.maven:architectury-api-419699:5137938"))
+    compileOnly(fg.deobf("curse.maven:distant-horizons-508933:10154159"))
     // Display-only public API; optional provider is not bundled in the runtime JAR.
     compileOnly(fg.deobf("curse.maven:pneumaticcraft-repressurized-281849:8411196"))
     testImplementation(fg.deobf("curse.maven:pneumaticcraft-repressurized-281849:8411196"))

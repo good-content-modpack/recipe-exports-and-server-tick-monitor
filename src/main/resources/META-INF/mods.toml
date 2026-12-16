@@ -9,7 +9,7 @@ displayName="${mod_name}"
 displayTest="IGNORE_SERVER_VERSION"
 authors="Better Content"
 description='''
-Command-driven export of the final live server recipe graph and registry evidence.
+Command-driven export of the final live server recipe graph and registry evidence, plus read-only server tick diagnostics.
 '''
 
 [[dependencies.${mod_id}]]
@@ -24,4 +24,11 @@ modId="minecraft"
 mandatory=true
 versionRange="[${minecraft_version},1.21)"
 ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="distanthorizons"
+mandatory=false
+versionRange="[3.4.1]"
+ordering="AFTER"
 side="BOTH"
