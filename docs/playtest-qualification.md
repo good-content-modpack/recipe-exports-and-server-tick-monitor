@@ -1,4 +1,4 @@
-# Runtime diagnostics: playtest qualification inventory
+# Recipe Exports & Server Tick Monitor — playtest qualification inventory
 
 Authoring inventory, **not an execution receipt**. No tests or native sessions were run for this document. This repository's principal shipped promise is bounded, opt-in `BC_PLAYTEST schema=bc.playtest.v1` diagnostic output and explicit source identity from its **own** mod metadata, alongside operator-triggered export/snapshot and Debug-world observation. Diagnostic output must not affect gameplay or claim native multiplayer success by itself.
 
