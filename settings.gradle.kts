@@ -5,4 +5,4 @@ pluginManagement {
     }
 }
 
-rootProject.name = "better-runtime-diagnostics"
+rootProject.name = "recipe-exports-and-server-tick-monitor"

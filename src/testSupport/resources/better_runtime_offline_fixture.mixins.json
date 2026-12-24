@@ -1,8 +1,8 @@
 {
   "required": true,
   "minVersion": "0.8",
-  "package": "com.bettercontent.runtimetestsupport.mixin.fixture",
-  "plugin": "com.bettercontent.runtimetestsupport.fixture.OfflineClientMixinPlugin",
+  "package": "com.goodcontent.runtimetestsupport.mixin.fixture",
+  "plugin": "com.goodcontent.runtimetestsupport.fixture.OfflineClientMixinPlugin",
   "compatibilityLevel": "JAVA_17",
   "refmap": "better_runtime_test_support.refmap.json",
   "client": ["OfflineUserApiMixin"],
