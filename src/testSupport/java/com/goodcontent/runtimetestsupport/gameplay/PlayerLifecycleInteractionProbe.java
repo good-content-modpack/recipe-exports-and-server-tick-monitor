@@ -13,6 +13,7 @@ import com.goodcontent.footprintsanddeathechoes.storage.DeathTraceSavedData;
 import com.goodcontent.perliferpgstats.common.data.StatsCap;
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnPoint;
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnService;
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -29,6 +30,8 @@ import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.common.util.FakePlayer;
 import net.minecraftforge.event.TickEvent;
@@ -64,10 +67,10 @@ public final class PlayerLifecycleInteractionProbe {
         final long startedNanos = System.nanoTime();
         final int startedTick;
         final List<Map<String, Object>> events = new ArrayList<>();
-        final ListTag inventory;
+        ListTag inventory;
         final CuriosSnapshot curios;
-        final int xpLevel, xpTotal;
-        final float xpProgress;
+        int xpLevel, xpTotal;
+        float xpProgress;
         final UUID life;
         final double[] metrics;
         final String recap;
@@ -81,16 +84,18 @@ public final class PlayerLifecycleInteractionProbe {
             server = p.server; player = p.getUUID(); original = p;
             binding = binding(); startedTick = server.getTickCount();
             lastSequence = input.get("sequence").getAsInt();
-            inventory = p.getInventory().save(new ListTag()).copy();
             curios = curiosSnapshot(p);
             check(!curios.backpack().isEmpty() && !curios.backpackUuid().isEmpty(),
                     "lifecycle requires actual equipped better_backpack[0] with an already native-initialized contents UUID");
-            xpLevel = p.experienceLevel; xpTotal = p.totalExperience; xpProgress = p.experienceProgress;
             LifeRecord record = record(p);
             life = record.lifeId(); metrics = metrics(record); recap = recap(record);
             var stats = StatsCap.INSTANCE.get(p);
             check(stats != null, "native RPG capability missing"); rpgBefore = stats.serializeNBT().toString();
             poolsBefore = DeathTraceSavedData.Companion.get(p.serverLevel()).poolCount();
+        }
+        void captureAuthoredBaseline() {
+            inventory = original.getInventory().save(new ListTag()).copy();
+            xpLevel = original.experienceLevel; xpTotal = original.totalExperience; xpProgress = original.experienceProgress;
         }
     }
 
@@ -117,14 +122,37 @@ public final class PlayerLifecycleInteractionProbe {
             ItemStack sentinel = new ItemStack(Items.PAPER, 7);
             sentinel.setHoverName(Component.literal("Native lifecycle sentinel"));
             sentinel.getOrCreateTag().putString("bc_lifecycle_episode", binding.get("run") + ":" + input.get("sequence").getAsInt());
-            player.getInventory().setItem(slot, sentinel);
-            player.setExperienceLevels(17); // Authored native XP fixture, not earned progression.
-            prepareWorld(player);
-            session = new Session(player, input);
+            var plan = planWorld(player);
+            var prepared = new Session(player, input); // Backpack identity and required capabilities before any fixture writes.
+            var edits = new ArrayList<SetupCell>();
+            int work = slot;
+            int xpBefore = player.experienceLevel;
+            int totalBefore = player.totalExperience;
+            float progressBefore = player.experienceProgress;
+            ArenaTotemBlockEntity totem;
+            try {
+                applyWorld(player, plan, edits);
+                var entity = player.serverLevel().getBlockEntity(TOTEM);
+                check(entity instanceof ArenaTotemBlockEntity, "native totem missing");
+                totem = (ArenaTotemBlockEntity) entity;
+                check(player.getInventory().getItem(work).isEmpty(), "lifecycle sentinel slot changed during world setup");
+                player.getInventory().setItem(work, sentinel);
+                player.setExperienceLevels(17); // Authored native XP fixture, not earned progression.
+                prepared.captureAuthoredBaseline();
+                setFixtureSpawn(player);
+            } catch (RuntimeException failure) {
+                var level = player.serverLevel();
+                throw FixtureCleanup.attemptAll(failure,
+                        () -> { if (player.getInventory().getItem(work) == sentinel) player.getInventory().setItem(work, ItemStack.EMPTY); },
+                        () -> { player.setExperienceLevels(xpBefore); player.totalExperience = totalBefore; player.experienceProgress = progressBefore; },
+                        () -> {
+                            var cleanup = FixtureCleanup.restoreReverse(null, edits, edit -> edit.restore(level));
+                            if (cleanup != null) throw cleanup;
+                        });
+            }
+            session = prepared;
             player.teleportTo(player.serverLevel(), TOTEM.getX() + .5, TOTEM.getY(), TOTEM.getZ() + 2.5, 0, 0);
-            var entity = player.serverLevel().getBlockEntity(TOTEM);
-            check(entity instanceof ArenaTotemBlockEntity, "native totem missing");
-            boolean accepted = ArenaMatchService.handleButton(player, (ArenaTotemBlockEntity) entity, 1);
+            boolean accepted = ArenaMatchService.handleButton(player, totem, 1);
             check(accepted && ArenaMatchService.containsLifeRecordParticipant(player), "native trial did not start");
             check(LifeRecords.inArena(player), "actual Arena -> Door typed eligibility bridge not registered/consumed");
             check(player.getPersistentData().contains(SNAPSHOT, 10), "native kit snapshot absent");
@@ -168,22 +196,48 @@ public final class PlayerLifecycleInteractionProbe {
         };
     }
 
-    private static void prepareWorld(ServerPlayer player) {
+    private record PlannedCell(BlockPos pos, BlockState before, BlockState after) {}
+    private record SetupCell(PlannedCell edit, BlockEntity entity) {
+        void restore(net.minecraft.server.level.ServerLevel level) {
+            check(level.hasChunkAt(edit.pos()), "lifecycle rollback chunk unloaded");
+            check(level.getBlockState(edit.pos()) == edit.after() && level.getBlockEntity(edit.pos()) == entity,
+                    "refusing to overwrite replacement lifecycle cell " + edit.pos());
+            check(level.setBlockAndUpdate(edit.pos(), edit.before()), "lifecycle rollback failed at " + edit.pos());
+        }
+    }
+    private static List<PlannedCell> planWorld(ServerPlayer player) {
         var level = player.serverLevel();
-        check(level.getBlockState(TOTEM).isAir(), "would replace foreign totem fixture block");
-        for (int dx = -10; dx <= 10; dx++) for (int dz = -10; dz <= 10; dz++) {
-            BlockPos feet = TOTEM.offset(dx, 0, dz);
-            check(level.getBlockState(feet).isAir() && level.getBlockState(feet.above()).isAir(), "foreign block in authored trial headroom");
-            check(level.getBlockState(feet.below()).isAir() || level.getBlockState(feet.below()).is(Blocks.GRASS_BLOCK), "foreign trial support");
-            level.setBlockAndUpdate(feet.below(), Blocks.GRASS_BLOCK.defaultBlockState());
+        var plan = new ArrayList<PlannedCell>();
+        for (BlockPos center : List.of(TOTEM, PERSONAL_SPAWN)) {
+            int radius = center.equals(TOTEM) ? 10 : 2;
+            for (int dx = -radius; dx <= radius; dx++) for (int dz = -radius; dz <= radius; dz++) {
+                BlockPos feet = center.offset(dx, 0, dz);
+                check(level.hasChunkAt(feet) && level.getBlockState(feet).isAir() && level.getBlockState(feet.above()).isAir(),
+                        "foreign or unloaded lifecycle headroom " + feet);
+                var below = level.getBlockState(feet.below());
+                check((below.isAir() || below.is(Blocks.GRASS_BLOCK)) && level.getBlockEntity(feet.below()) == null,
+                        "foreign lifecycle support " + feet.below());
+                if (below != Blocks.GRASS_BLOCK.defaultBlockState())
+                    plan.add(new PlannedCell(feet.below(), below, Blocks.GRASS_BLOCK.defaultBlockState()));
+            }
         }
-        for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) {
-            BlockPos feet = PERSONAL_SPAWN.offset(dx, 0, dz);
-            check(level.getBlockState(feet).isAir() && level.getBlockState(feet.above()).isAir(), "foreign native respawn headroom");
-            check(level.getBlockState(feet.below()).isAir() || level.getBlockState(feet.below()).is(Blocks.GRASS_BLOCK), "foreign native respawn support");
-            level.setBlockAndUpdate(feet.below(), Blocks.GRASS_BLOCK.defaultBlockState());
+        plan.add(new PlannedCell(TOTEM, level.getBlockState(TOTEM), ArenaBlocks.ARENA_TOTEM.get().defaultBlockState()));
+        return plan;
+    }
+    private static void applyWorld(ServerPlayer player, List<PlannedCell> plan, List<SetupCell> applied) {
+        var level = player.serverLevel();
+        for (var edit : plan) {
+            check(level.hasChunkAt(edit.pos()) && level.getBlockState(edit.pos()) == edit.before()
+                    && level.getBlockEntity(edit.pos()) == null, "lifecycle cell changed before placement " + edit.pos());
+            try {
+                check(level.setBlockAndUpdate(edit.pos(), edit.after()), "lifecycle setup write failed at " + edit.pos());
+            } finally {
+                if (level.getBlockState(edit.pos()) == edit.after()) applied.add(new SetupCell(edit, level.getBlockEntity(edit.pos())));
+            }
+            check(level.getBlockState(edit.pos()) == edit.after(), "lifecycle cell changed during placement " + edit.pos());
         }
-        level.setBlockAndUpdate(TOTEM, ArenaBlocks.ARENA_TOTEM.get().defaultBlockState());
+    }
+    private static void setFixtureSpawn(ServerPlayer player) {
         // Use actual owner API, not guessed persistent tags or direct event calls. This is an authored fixture spawn.
         var prepared = PersonalRespawnService.INSTANCE.setRespawnPoint(player,
                 new PersonalRespawnPoint("minecraft:overworld", PERSONAL_SPAWN.getX(), PERSONAL_SPAWN.getY(), PERSONAL_SPAWN.getZ()));

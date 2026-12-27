@@ -9,8 +9,19 @@ import net.minecraft.network.chat.Component;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 
+import java.util.function.Consumer;
+
 public final class RecipeGraphCommands {
     private RecipeGraphCommands() {}
+
+    static int reportRecipePolicy(RecipePolicyVerifier.Outcome outcome, Consumer<Component> success, Consumer<Component> failure) {
+        if (!outcome.passed()) {
+            failure.accept(Component.literal("Recipe policy verification failed; report -> " + outcome.report()));
+            return 0;
+        }
+        success.accept(Component.literal("Recipe policy verification passed -> " + outcome.report()));
+        return 1;
+    }
 
     @SubscribeEvent
     public static void register(RegisterCommandsEvent event) {
@@ -57,9 +68,9 @@ public final class RecipeGraphCommands {
                 }))
                 .then(Commands.literal("recipe-policy").executes(context -> {
                     try {
-                        var output = RecipePolicyVerifier.verify(context.getSource().getServer());
-                        context.getSource().sendSuccess(() -> Component.literal("Recipe policy verification -> " + output), true);
-                        return 1;
+                        var source = context.getSource();
+                        return reportRecipePolicy(RecipePolicyVerifier.verify(source.getServer()),
+                                message -> source.sendSuccess(() -> message, true), source::sendFailure);
                     } catch (Exception failure) {
                         context.getSource().sendFailure(Component.literal("Recipe policy verification failed: " + failure));
                         return 0;

@@ -1,5 +1,6 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -7,12 +8,14 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -87,7 +90,8 @@ public final class StructureLootPersonalProbe {
         ServerPlayer second = players.get(0);
         List<ServerPlayer> pair = List.of(owner, second);
         if (pair.stream().anyMatch(p -> p.getLuck() != 0f)) throw new IllegalStateException("declared zero-luck native loot fixture has nonzero player luck");
-        List<PlayerState> states = pair.stream().map(PlayerState::new).toList();
+        var firstActor = new PlayerState(owner);
+        var secondActor = new PlayerState(second);
         List<Map<String, Object>> samples = new ArrayList<>();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("review_sha256", expected);
@@ -117,16 +121,20 @@ public final class StructureLootPersonalProbe {
             throw new IllegalStateException("Lootr fixture would overwrite foreign blocks");
         var block = ForgeRegistries.BLOCKS.getValue(new ResourceLocation("lootr:lootr_chest"));
         if (block == null || block == Blocks.AIR) throw new IllegalStateException("actual Lootr chest block unavailable");
+        LootrChestBlockEntity ownedChest = null;
+        Throwable primary = null;
         try {
-            for (ServerPlayer p : pair) {
-                p.closeContainer(); p.setShiftKeyDown(false); p.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
-                p.teleportTo(level, FIXTURE.getX() + .5, FIXTURE.getY(), FIXTURE.getZ() + 2.5, 180, 15);
-            }
+            firstActor.prepare(level);
+            secondActor.prepare(level);
             for (JsonElement element : review.getAsJsonObject("native_probe").getAsJsonArray("tables")) {
                 ResourceLocation table = new ResourceLocation(element.getAsString());
                 if (!owner.server.getLootData().getKeys(LootDataType.TABLE).contains(table)) throw new IllegalStateException("missing reviewed table " + table);
-                level.setBlock(FIXTURE, block.defaultBlockState(), 3);
-                if (!(level.getBlockEntity(FIXTURE) instanceof LootrChestBlockEntity chest)) throw new IllegalStateException("not a Lootr block entity");
+                if (!level.getBlockState(FIXTURE).isAir() || level.getBlockEntity(FIXTURE) != null)
+                    throw new IllegalStateException("foreign block at Lootr sample position");
+                if (!level.setBlock(FIXTURE, block.defaultBlockState(), 3)
+                        || !(level.getBlockEntity(FIXTURE) instanceof LootrChestBlockEntity chest))
+                    throw new IllegalStateException("not a Lootr block entity");
+                ownedChest = chest;
                 // Give only the newly authored block its table. No existing/world-generated
                 // chest, cache or inventory is reassigned, cleared or migrated.
                 chest.setLootTable(table, 20261020L);
@@ -135,12 +143,12 @@ public final class StructureLootPersonalProbe {
                 var data = DataStorage.getContainerData(level, FIXTURE, tile);
                 if (data == null || data.getInventory(owner) != null || data.getInventory(second) != null)
                     throw new IllegalStateException("fresh Lootr tile already has personal inventory");
-                ILootrInventory first = openPersonal(owner, chest, policy);
+                ILootrInventory first = openPersonal(firstActor, chest, policy);
                 CompoundTag firstBefore = snapshot(first);
-                owner.closeContainer();
-                ILootrInventory other = openPersonal(second, chest, policy);
+                firstActor.closeOwnedMenu();
+                ILootrInventory other = openPersonal(secondActor, chest, policy);
                 CompoundTag secondBefore = snapshot(other);
-                second.closeContainer();
+                secondActor.closeOwnedMenu();
                 if (first == other || data.getInventory(owner) != first || data.getInventory(second) != other)
                     throw new IllegalStateException("Lootr aliased players or bypassed native per-player cache");
                 // Equal RNG outcomes are legal. Independent object/cache ownership, not
@@ -152,12 +160,12 @@ public final class StructureLootPersonalProbe {
                 if (removed.isEmpty()) throw new IllegalStateException("native personal inventory removal failed");
                 CompoundTag firstAfter = snapshot(first);
                 if (firstAfter.equals(firstBefore) || !snapshot(other).equals(secondBefore)) throw new IllegalStateException("Lootr personal mutation was shared or lost");
-                ILootrInventory repeat = openPersonal(owner, chest, policy);
+                ILootrInventory repeat = openPersonal(firstActor, chest, policy);
                 if (repeat != first || !snapshot(repeat).equals(firstAfter)) throw new IllegalStateException("Lootr second open rerolled depleted personal inventory");
-                owner.closeContainer();
-                ILootrInventory otherRepeat = openPersonal(second, chest, policy);
+                firstActor.closeOwnedMenu();
+                ILootrInventory otherRepeat = openPersonal(secondActor, chest, policy);
                 if (otherRepeat != other || !snapshot(otherRepeat).equals(secondBefore)) throw new IllegalStateException("Lootr other player cache changed after first-player removal");
-                second.closeContainer();
+                secondActor.closeOwnedMenu();
                 if (!chest.getOpeners().containsAll(pair.stream().map(ServerPlayer::getUUID).toList()) || !table.equals(chest.getTable()))
                     throw new IllegalStateException("native Lootr opener/table state missing");
                 samples.add(Map.of("table", table.toString(), "authored_container_seed", 20261020L, "tile_uuid", tile.toString(),
@@ -166,22 +174,35 @@ public final class StructureLootPersonalProbe {
                         "origin", "authored_fresh_lootr_block_native_useItemOn_and_menu"));
                 // Removal is only of this newly authored block. Its generated saved Lootr
                 // cache/evidence remains retained; no DataStorage.clear* API is called.
-                level.setBlock(FIXTURE, Blocks.AIR.defaultBlockState(), 3);
+                removeSample(level, chest);
+                ownedChest = null;
             }
             result.put("personal_rolls", samples);
             result.put("native_negative_contexts", negativeContexts(owner, policy));
-            result.put("generated_structure", generatedShipwreck(owner, policy));
+            result.put("generated_structure", generatedShipwreck(firstActor, policy));
             result.put("consumer_reachability", consumerReachability(owner, review));
             @SuppressWarnings("unchecked") Map<String, Object> reach = (Map<String, Object>) result.get("consumer_reachability");
             @SuppressWarnings("unchecked") Map<String, Object> generated = (Map<String, Object>) result.get("generated_structure");
             result.put("complete", Boolean.TRUE.equals(reach.get("complete")) && Boolean.TRUE.equals(generated.get("complete")));
             result.put("limitations", "Finite native samples and one naturally generated shipwreck are representative, not exhaustive distributions. Data reachability is not placement frequency; unresolved/unknown active consumers remain blocking findings, never assumed empty.");
             return result;
+        } catch (Exception | Error failure) {
+            primary = failure;
+            throw failure;
         } finally {
-            for (ServerPlayer p : pair) p.closeContainer();
-            level.setBlock(FIXTURE, Blocks.AIR.defaultBlockState(), 3);
-            for (PlayerState state : states) state.restore();
+            var sample = ownedChest;
+            var cleanup = FixtureCleanup.attemptAll(null, firstActor::closeOwnedMenu, secondActor::closeOwnedMenu,
+                    () -> { if (sample != null) removeSample(level, sample); }, firstActor::restore, secondActor::restore);
+            if (cleanup != null) {
+                if (primary == null) throw cleanup;
+                if (primary != cleanup) primary.addSuppressed(cleanup);
+            }
         }
+    }
+
+    private static void removeSample(ServerLevel level, LootrChestBlockEntity owned) {
+        if (level.getBlockEntity(FIXTURE) != owned) throw new IllegalStateException("refusing to remove replacement Lootr chest");
+        if (!level.setBlock(FIXTURE, Blocks.AIR.defaultBlockState(), 3)) throw new IllegalStateException("Lootr sample removal failed");
     }
 
     private static boolean live(ServerPlayer p) {
@@ -190,10 +211,9 @@ public final class StructureLootPersonalProbe {
                 && p.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
     }
 
-    private static ILootrInventory openPersonal(ServerPlayer player, LootrChestBlockEntity chest, Policy policy) {
-        if (!live(player)) throw new IllegalStateException("native Lootr network player disconnected");
-        var action = player.gameMode.useItemOn(player, player.serverLevel(), ItemStack.EMPTY, InteractionHand.MAIN_HAND,
-                new BlockHitResult(Vec3.atCenterOf(chest.getBlockPos()), Direction.SOUTH, chest.getBlockPos(), false));
+    private static ILootrInventory openPersonal(PlayerState actor, LootrChestBlockEntity chest, Policy policy) {
+        ServerPlayer player = actor.player;
+        var action = actor.useChest(chest.getBlockPos());
         if (!action.consumesAction() || !(player.containerMenu instanceof ChestMenu menu)
                 || !(menu.getContainer() instanceof ILootrInventory inventory)
                 || !inventory.getPos().equals(chest.getBlockPos()) || !chest.getOpeners().contains(player.getUUID()))
@@ -251,7 +271,8 @@ public final class StructureLootPersonalProbe {
                 "origin", "native CHEST-origin table pipeline; not a mob spawn/AI or physical helper placement claim");
     }
 
-    private static Map<String, Object> generatedShipwreck(ServerPlayer player, Policy policy) {
+    private static Map<String, Object> generatedShipwreck(PlayerState actor, Policy policy) {
+        ServerPlayer player = actor.player;
         ServerLevel level = player.serverLevel();
         BlockPos search = new BlockPos(1_006_000, 64, 1_006_000);
         TagKey<Structure> tag = TagKey.create(Registries.STRUCTURE, new ResourceLocation("minecraft:shipwreck"));
@@ -291,15 +312,13 @@ public final class StructureLootPersonalProbe {
                     row.put("block", ForgeRegistries.BLOCKS.getKey(entity.getBlockState().getBlock()).toString()); row.put("table_before_open", table);
                     row.put("native_block_entity_before", before.toString());
                     if (table.equals("minecraft:chests/shipwreck_supply")) {
-                        player.closeContainer(); player.teleportTo(level, pos.getX() + .5, pos.getY(), pos.getZ() + 2.5, 180, 10);
-                        player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY); player.setShiftKeyDown(false);
-                        var action = player.gameMode.useItemOn(player, level, ItemStack.EMPTY, InteractionHand.MAIN_HAND,
-                                new BlockHitResult(Vec3.atCenterOf(pos), Direction.SOUTH, pos, false));
+                        player.teleportTo(level, pos.getX() + .5, pos.getY(), pos.getZ() + 2.5, 180, 10);
+                        var action = actor.useChest(pos);
                         if (!action.consumesAction() || !(player.containerMenu instanceof ChestMenu menu)) throw new IllegalStateException("generated physical supply chest did not open natively");
                         Container inventory = menu.getContainer();
                         for (int slot = 0; slot < inventory.getContainerSize(); slot++) policy.check(inventory.getItem(slot));
                         row.put("native_opened_inventory", snapshot(inventory).toString()); row.put("lootr_personal_menu", inventory instanceof ILootrInventory);
-                        player.closeContainer(); openedSupply = true;
+                        actor.closeOwnedMenu(); openedSupply = true;
                     }
                     containers.add(row);
                 }
@@ -586,12 +605,60 @@ public final class StructureLootPersonalProbe {
 
     private static String sha256(byte[] bytes) throws Exception { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
 
-    private record PlayerState(ServerPlayer player, ServerLevel level, Vec3 position, float yaw, float pitch,
-                               int selected, ItemStack held, boolean shift) {
-        PlayerState(ServerPlayer player) { this(player, player.serverLevel(), player.position(), player.getYRot(), player.getXRot(), player.getInventory().selected, player.getMainHandItem().copy(), player.isShiftKeyDown()); }
+    private static final class PlayerState {
+        final ServerPlayer player;
+        final ServerLevel level;
+        final Vec3 position;
+        final float yaw, pitch;
+        final int selected, work;
+        final boolean shift;
+        AbstractContainerMenu ownedMenu;
+        boolean prepared;
+        PlayerState(ServerPlayer player) {
+            this.player = player;
+            level = player.serverLevel(); position = player.position(); yaw = player.getYRot(); pitch = player.getXRot();
+            selected = player.getInventory().selected; shift = player.isShiftKeyDown();
+            if (player.containerMenu != player.inventoryMenu || !player.containerMenu.getCarried().isEmpty())
+                throw new IllegalStateException("Lootr fixture requires idle actor without a carried stack");
+            int workSlot = selected;
+            if (!player.getInventory().getItem(workSlot).isEmpty()) {
+                for (workSlot = 0; workSlot < 9 && !player.getInventory().getItem(workSlot).isEmpty(); workSlot++) { }
+                if (workSlot == 9) throw new IllegalStateException("Lootr fixture needs an empty hotbar slot");
+            }
+            work = workSlot;
+        }
+        void prepare(ServerLevel target) {
+            prepared = true;
+            player.setShiftKeyDown(false);
+            select(work);
+            player.teleportTo(target, FIXTURE.getX() + .5, FIXTURE.getY(), FIXTURE.getZ() + 2.5, 180, 15);
+        }
+        net.minecraft.world.InteractionResult useChest(BlockPos pos) {
+            if (!live(player) || player.containerMenu != player.inventoryMenu || !player.getMainHandItem().isEmpty())
+                throw new IllegalStateException("Lootr fixture actor/menu/work slot drifted");
+            try {
+                return player.gameMode.useItemOn(player, player.serverLevel(), ItemStack.EMPTY, InteractionHand.MAIN_HAND,
+                        new BlockHitResult(Vec3.atCenterOf(pos), Direction.SOUTH, pos, false));
+            } finally {
+                if (player.containerMenu != player.inventoryMenu) ownedMenu = player.containerMenu;
+            }
+        }
+        void closeOwnedMenu() {
+            if (ownedMenu != null && player.containerMenu == ownedMenu) player.closeContainer();
+            ownedMenu = null;
+        }
         void restore() {
-            player.closeContainer(); player.getInventory().selected = selected; player.setItemInHand(InteractionHand.MAIN_HAND, held);
-            player.setShiftKeyDown(shift); player.teleportTo(level, position.x, position.y, position.z, yaw, pitch);
+            if (!prepared) return;
+            var failure = FixtureCleanup.attemptAll(null,
+                    () -> { if (player.getInventory().selected == work) select(selected); },
+                    () -> player.setShiftKeyDown(shift),
+                    () -> player.teleportTo(level, position.x, position.y, position.z, yaw, pitch));
+            if (failure != null) throw failure;
+        }
+        private void select(int slot) {
+            if (player.getInventory().selected == slot) return;
+            player.getInventory().selected = slot;
+            player.connection.send(new ClientboundSetCarriedItemPacket(slot));
         }
     }
 

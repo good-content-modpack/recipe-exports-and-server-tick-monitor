@@ -1,12 +1,15 @@
 package com.goodcontent.runtimetestsupport;
 
+import com.goodcontent.runtimetestsupport.fixture.DeepVoidOutcome;
 import net.sombrius.thedeepvoid.configuration.DeepVoidConfigConfiguration;
 import net.sombrius.thedeepvoid.network.TheDeepVoidModVariables;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -25,8 +28,8 @@ public final class DeepVoidTickProbe {
     private static final String RUN = System.getProperty("bc.pack_test.diagnostics.run_id", "");
     private static final Set<UUID> consumed = new HashSet<>();
     private static Armed armed;
-    private record Armed(UUID nonce, String kind, UUID player, int tick, String source, int bottom,
-                         double threshold, double originalX, double originalY, double originalZ, boolean voidEnabled) {}
+    private record Armed(UUID nonce, String kind, ServerPlayer actor, ServerLevel source, int tick,
+                         Vec3 origin, Vec3 originalMotion, float yaw, float pitch, boolean voidEnabled) {}
     private DeepVoidTickProbe() {}
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
@@ -41,13 +44,18 @@ public final class DeepVoidTickProbe {
         if (fields.length != 4 || !fields[0].equals(RUN) || !UUID.fromString(fields[2]).equals(player.getUUID()))
             throw new IllegalStateException("native Deep Void request identity mismatch");
         UUID nonce = UUID.fromString(fields[1]);
-        if (consumed.contains(nonce)) return;
+        if (consumed.contains(nonce)) {
+            Files.delete(request);
+            LogManager.getLogger("DeepVoidTickProbe").warn("BC_DEEPVOID_REJECTED run={} nonce={} reason=repeated_request", RUN, nonce);
+            return;
+        }
         String kind = fields[3];
         if (!Set.of("above", "disabled", "entry").contains(kind) || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL
                 || !player.serverLevel().dimension().equals(Level.OVERWORLD))
             throw new IllegalStateException("native Deep Void arm requires an eligible real Survival Overworld player");
         int bottom = player.serverLevel().getMinBuildHeight();
         if (bottom >= -64) throw new IllegalStateException("native Deep Void scenario did not load the packaged extended-bottom Overworld");
+        if (player.getY() < bottom) throw new IllegalStateException("Deep Void fixture requires a safe source pose before setup");
         boolean enabled = (boolean) DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.get();
         if (!enabled) throw new IllegalStateException("packaged native void route is disabled; do not override its eligibility");
         var variables = player.getCapability(TheDeepVoidModVariables.PLAYER_VARIABLES_CAPABILITY)
@@ -57,37 +65,70 @@ public final class DeepVoidTickProbe {
         Files.delete(request); // No restart replay or automatically repeated native operation.
         consumed.add(nonce);
         double threshold = bottom - 6.0;
-        armed = new Armed(nonce, kind, player.getUUID(), player.server.getTickCount(), player.serverLevel().dimension().location().toString(),
-            bottom, threshold, player.getX(), player.getY(), player.getZ(), enabled);
-        if (kind.equals("disabled")) DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.set(false);
-        // Same-dimension positioning is fixture setup; destination transfer belongs exclusively to the upstream player tick.
-        double y = kind.equals("above") ? threshold + 0.001 : threshold - 0.001;
-        player.setDeltaMovement(Vec3.ZERO);
-        player.connection.teleport(player.getX(), y, player.getZ(), player.getYRot(), player.getXRot());
-        LogManager.getLogger("DeepVoidTickProbe").info("BC_DEEPVOID_BEFORE run={} nonce={} case={} uuid={} tick={} dimension={} bottom={} threshold={} y={} mode=survival natural={} void_enabled={} other_enabled={} end_enabled={}",
-            RUN, nonce, kind, player.getUUID(), armed.tick(), armed.source(), bottom, threshold, player.getY(), variables.naturalTeleport,
-            DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.get(), DeepVoidConfigConfiguration.ALLOWOTHERWORLDTP.get(), DeepVoidConfigConfiguration.PLAYERSTELEPORTINEND.get());
+        Armed current = new Armed(nonce, kind, player, player.serverLevel(), player.server.getTickCount(),
+                player.position(), player.getDeltaMovement(), player.getYRot(), player.getXRot(), enabled);
+        armed = current;
+        try {
+            if (kind.equals("disabled")) DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.set(false);
+            // Same-dimension setup only. The upstream tick owns the transition.
+            double y = kind.equals("above") ? threshold + 0.001 : threshold - 0.001;
+            player.setDeltaMovement(Vec3.ZERO);
+            player.connection.teleport(player.getX(), y, player.getZ(), player.getYRot(), player.getXRot());
+            LogManager.getLogger("DeepVoidTickProbe").info("BC_DEEPVOID_BEFORE run={} nonce={} case={} uuid={} tick={} dimension={} bottom={} threshold={} y={} mode=survival natural={} void_enabled={} other_enabled={} end_enabled={}",
+                RUN, nonce, kind, player.getUUID(), current.tick(), current.source().dimension().location(), bottom, threshold, player.getY(), variables.naturalTeleport,
+                DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.get(), DeepVoidConfigConfiguration.ALLOWOTHERWORLDTP.get(), DeepVoidConfigConfiguration.PLAYERSTELEPORTINEND.get());
+        } catch (RuntimeException | Error failure) {
+            try { release(current, player.serverLevel() == current.source()); }
+            catch (RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void after(TickEvent.PlayerTickEvent event) {
         if (!ENABLED || event.phase != TickEvent.Phase.END || !(event.player instanceof ServerPlayer player)) return;
         Armed current = armed;
-        if (current == null || !current.player().equals(player.getUUID())) return;
+        if (current == null || current.actor() != player) return;
+        boolean stillInSource = player.serverLevel() == current.source();
+        boolean restorePose = stillInSource;
         try {
             var variables = player.getCapability(TheDeepVoidModVariables.PLAYER_VARIABLES_CAPABILITY)
                 .orElseThrow(() -> new IllegalStateException("native Deep Void capability disappeared after its player tick"));
-            LogManager.getLogger("DeepVoidTickProbe").info("BC_DEEPVOID_AFTER run={} nonce={} case={} uuid={} tick={} dimension={} bottom={} y={} natural={} mode={}",
-                RUN, current.nonce(), current.kind(), player.getUUID(), player.server.getTickCount(),
-                player.serverLevel().dimension().location(), player.serverLevel().getMinBuildHeight(), player.getY(), variables.naturalTeleport,
-                player.gameMode.getGameModeForPlayer().getName());
-            if (!current.kind().equals("entry") && !variables.naturalTeleport && player.serverLevel().dimension().equals(Level.OVERWORLD)) {
-                player.setDeltaMovement(Vec3.ZERO);
-                player.connection.teleport(current.originalX(), current.originalY(), current.originalZ(), player.getYRot(), player.getXRot());
+            var destination = player.serverLevel().dimension().location();
+            var outcome = DeepVoidOutcome.classify(current.kind().equals("entry"), stillInSource,
+                    destination.toString().equals("the_deep_void:deep_void"), variables.naturalTeleport,
+                    player.server.getTickCount() == current.tick());
+            restorePose = outcome.restoreSourcePose();
+            var logger = LogManager.getLogger("DeepVoidTickProbe");
+            if (!outcome.accepted()) logger.warn("BC_DEEPVOID_REJECTED run={} nonce={} case={} dimension={} natural={}",
+                    RUN, current.nonce(), current.kind(), destination, variables.naturalTeleport);
+            logger.info("BC_DEEPVOID_AFTER run={} nonce={} case={} uuid={} tick={} dimension={} bottom={} y={} natural={} mode={} accepted={}",
+                RUN, current.nonce(), current.kind(), player.getUUID(), player.server.getTickCount(), destination,
+                player.serverLevel().getMinBuildHeight(), player.getY(), variables.naturalTeleport,
+                player.gameMode.getGameModeForPlayer().getName(), outcome.accepted());
+        } finally {
+            release(current, restorePose);
+        }
+    }
+
+    @SubscribeEvent
+    public static void stopping(ServerStoppingEvent event) {
+        Armed current = armed;
+        if (current == null || current.actor().server != event.getServer()) return;
+        release(current, current.actor().serverLevel() == current.source());
+    }
+
+    private static void release(Armed current, boolean restoreSourcePose) {
+        armed = null;
+        try {
+            if (restoreSourcePose) {
+                var actor = current.actor();
+                var origin = current.origin();
+                actor.setDeltaMovement(current.originalMotion());
+                actor.connection.teleport(origin.x, origin.y, origin.z, current.yaw(), current.pitch());
             }
         } finally {
-            DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.set(current.voidEnabled());
-            armed = null;
+            if (current.kind().equals("disabled")) DeepVoidConfigConfiguration.PLAYERSTELEPORTINVOID.set(current.voidEnabled());
         }
     }
 }

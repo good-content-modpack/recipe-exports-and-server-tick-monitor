@@ -61,14 +61,21 @@ public final class DebugWorldProbe {
         }
         if (MODE.equals("verify") && VERIFY_EXIT != null) exitVerifiedFixtureIfRequested(client);
         if (completed || !(MODE.equals("save") || MODE.equals("verify"))) return;
-        if (client.level == null || client.getSingleplayerServer() == null || ++ticks < 200) return;
+        if (client.level == null || client.player == null || client.getSingleplayerServer() == null || ++ticks < 200) return;
         // Leaving while EMI is baking recipes clears JEMI's runtime under its worker and
         // loses fluid recipes. The debug save must wait for that client work to finish.
         if (MODE.equals("save") && !ReflectiveEmiReadinessAdapter.isLoaded()) return;
-        completed = true;
+        var scheduled = actualIdentity(client);
+        if (scheduled == null) return;
         var server = client.getSingleplayerServer();
+        if (scheduled.server() != server) return;
+        completed = true;
         if (MODE.equals("save")) RecipeGraphMod.LOGGER.info("BC_DEBUG_EMI_READY");
         server.execute(() -> {
+            if (server.isShutdown() || server.getPlayerList().getPlayer(scheduled.playerId()) == null) {
+                RecipeGraphMod.LOGGER.error("BC_DEBUG_WORLD_FAILED mode={} reason=original_server_player_absent", MODE);
+                return;
+            }
             final DebugWorldMarker marker = DebugWorldMarker.get(server.overworld());
             if (MODE.equals("save")) marker.setValue(UUID.randomUUID().toString());
             final String markerValue = marker.value();
@@ -78,19 +85,23 @@ public final class DebugWorldProbe {
             if (MODE.equals("verify") && VERIFY_EXIT != null) {
                 // Capture on the client ONLY AFTER the actual server-thread LOADED marker.
                 client.execute(() -> {
-                    if (client.getSingleplayerServer() != server) return;
-                    var identity = actualIdentity(client);
-                    if (identity != null) verifyExitGate = VerifyWorldExitRequest.afterLoaded(VERIFY_EXIT, identity).orElse(null);
+                    if (client.getSingleplayerServer() != server || !scheduled.runIfCurrent(actualIdentity(client),
+                            () -> verifyExitGate = VerifyWorldExitRequest.afterLoaded(VERIFY_EXIT, scheduled).orElse(null))) {
+                        RecipeGraphMod.LOGGER.error("BC_DEBUG_WORLD_FAILED mode=verify reason=original_client_session_changed");
+                    }
                 });
             }
             if (MODE.equals("save")) {
                 client.execute(() -> {
-                    // Normal world exit saves and flushes the integrated server. Forcing every
-                    // chunk through saveEverything here can stall this full-pack fixture.
-                    client.level.disconnect();
-                    client.clearLevel();
-                    RecipeGraphMod.LOGGER.info("BC_DEBUG_WORLD_SAVED game_time={} marker={}", gameTime, markerValue);
-                    RecipeGraphMod.LOGGER.info("BC_DEBUG_WORLD_EXITED");
+                    if (!scheduled.runIfCurrent(actualIdentity(client), () -> {
+                        // Normal world exit saves and flushes the integrated server. Forcing every
+                        // chunk through saveEverything here can stall this full-pack fixture.
+                        client.level.disconnect();
+                        client.clearLevel();
+                        if (!server.isShutdown()) throw new IllegalStateException("Native debug save returned with a live integrated server");
+                        RecipeGraphMod.LOGGER.info("BC_DEBUG_WORLD_SAVED game_time={} marker={}", gameTime, markerValue);
+                        RecipeGraphMod.LOGGER.info("BC_DEBUG_WORLD_EXITED");
+                    })) RecipeGraphMod.LOGGER.error("BC_DEBUG_WORLD_FAILED mode=save reason=original_client_session_changed");
                 });
             }
         });

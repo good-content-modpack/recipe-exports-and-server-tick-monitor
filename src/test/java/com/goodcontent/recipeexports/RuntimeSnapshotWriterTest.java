@@ -38,10 +38,10 @@ final class RuntimeSnapshotWriterTest {
         assertEquals(java.util.List.of("recipes.json", "registries.json", "tags.json", "mods.json", "loot.json",
                         "trades.json", "worldgen.json", "dimensions.json", "lighting.json"),
                 completion.getAsJsonArray("files").asList().stream().map(value -> value.getAsString()).toList());
-        for (String name : RuntimeSnapshotWriter.FILES) {
-            JsonObject document = read(name);
-            for (String key : java.util.List.of("snapshot_id", "generated_at", "world")) {
-                assertEquals(completion.get(key), document.get(key), name + "/" + key);
+        for (var expected : Map.of("snapshot_id", "local-snapshot", "generated_at", "2026-01-01T00:00:00Z", "world", "local-world").entrySet()) {
+            assertEquals(expected.getValue(), completion.get(expected.getKey()).getAsString());
+            for (String name : RuntimeSnapshotWriter.FILES) {
+                assertEquals(expected.getValue(), read(name).get(expected.getKey()).getAsString(), name + "/" + expected.getKey());
             }
         }
         try (var paths = Files.list(output)) { assertEquals(10, paths.count()); }
@@ -65,8 +65,23 @@ final class RuntimeSnapshotWriterTest {
         mixed.get("tags.json").addProperty("snapshot_id", "other-snapshot");
         assertThrows(IOException.class, () -> RuntimeSnapshotWriter.write(output, mixed, envelope(true)));
         assertFalse(Files.exists(output.resolve("snapshot.json")));
+        RuntimeSnapshotWriter.write(output, documents(), envelope(true));
         mixed.remove("tags.json");
         assertThrows(IOException.class, () -> RuntimeSnapshotWriter.write(output, mixed, envelope(true)));
+        assertFalse(Files.exists(output.resolve("snapshot.json")));
+    }
+
+    @Test void commonNullOrNonTextIdentityDoesNotPublishCompletion() throws Exception {
+        for (var invalid : java.util.List.of(com.google.gson.JsonNull.INSTANCE,
+                new com.google.gson.JsonPrimitive(17), new com.google.gson.JsonPrimitive(" "))) {
+            RuntimeSnapshotWriter.write(output, documents(), envelope(true));
+            var rows = documents();
+            var completion = envelope(true);
+            completion.add("snapshot_id", invalid);
+            rows.values().forEach(row -> row.add("snapshot_id", invalid));
+            assertThrows(IOException.class, () -> RuntimeSnapshotWriter.write(output, rows, completion));
+            assertFalse(Files.exists(output.resolve("snapshot.json")));
+        }
     }
 
     @Test void writeFailureDoesNotPublishCompletion() throws Exception {

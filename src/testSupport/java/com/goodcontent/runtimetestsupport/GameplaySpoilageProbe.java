@@ -1,5 +1,7 @@
 package com.goodcontent.runtimetestsupport;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureAsset;
+import com.goodcontent.runtimetestsupport.fixture.FixtureOwner;
 import com.wdiscute.starcatcher.bobentity.FishingBobEntity;
 import com.wdiscute.starcatcher.blocks.tacklebox.TackleBoxContainer;
 import com.wdiscute.starcatcher.blocks.tacklebox.TackleBoxMenu;
@@ -8,7 +10,9 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -17,7 +21,11 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ComposterBlock;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModList;
+import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.registries.ForgeRegistries;
 import top.theillusivec4.curios.api.CuriosApi;
 
@@ -25,7 +33,25 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /** Nonshipping, run-bound caller supplies the strict request envelope. No bridge registrations here. */
+@Mod.EventBusSubscriber(modid = "better_runtime_test_support")
 public final class GameplaySpoilageProbe {
+    private static Session active;
+    private record OwnedStack(FixtureAsset<ItemStack, ItemStack> asset) {
+        OwnedStack(ItemStack stack) { this(new FixtureAsset<>(stack, stack.copy())); }
+        boolean matches(ItemStack stack) { return asset.matches(stack, stack, ItemStack::matches); }
+    }
+    private static final class Session {
+        final ServerPlayer actor;
+        final ServerLevel level;
+        final FixtureOwner owner;
+        OwnedStack held, backpack;
+        AbstractContainerMenu menu;
+        Session(ServerPlayer actor, String run, String nonce) {
+            this.actor = actor;
+            level = actor.serverLevel();
+            owner = new FixtureOwner(actor, level, run, nonce);
+        }
+    }
     private GameplaySpoilageProbe() {}
 
     public static Map<String, Object> run(ServerPlayer player, String action) {
@@ -43,11 +69,31 @@ public final class GameplaySpoilageProbe {
         out.put("produce", "heat_pipes:spoiled_produce"); out.put("meat", "heat_pipes:spoiled_meat");
         out.put("compost_chance", ComposterBlock.COMPOSTABLES.getFloat(produce));
         out.put("bait", "starcatcher:worm");
-        player.closeContainer();
         Item rodItem = item("starcatcher:humble_rod");
-        ItemStack held = player.getMainHandItem();
         Item tackleBox = item("starcatcher:tackle_box");
-        require(held.isEmpty() || held.is(rodItem) || (held.is(tackleBox) && !held.hasTag()), "refusing to replace nonfixture held item");
+        String run = System.getProperty("bc.pack_test.diagnostics.run_id");
+        String nonce = System.getProperty("bc.pack_test.gameplay_world.nonce");
+        Session session = active == null ? new Session(player, run, nonce) : active;
+        require(session.owner.matches(player, player.serverLevel(), run, nonce), "fixture belongs to another actor, level or run");
+        require(player.getMainHandItem().isEmpty() || (session.held != null && session.held.matches(player.getMainHandItem())),
+                "refusing to replace foreign held item");
+        require((player.containerMenu == player.inventoryMenu || player.containerMenu == session.menu)
+                && player.containerMenu.getCarried().isEmpty(), "refusing to close a foreign or occupied menu");
+        // Validate Curios ownership before changing the held stack or opening the tackle box.
+        var equipment = action.equals("spoilage") ? null : CuriosApi.getCuriosInventory(player).resolve().orElseThrow()
+                .getStacksHandler("better_backpack").orElseThrow().getStacks();
+        Item backpack = equipment == null ? null : item("sophisticatedbackpacks:backpack");
+        if (equipment != null) {
+            require(equipment.getSlots() >= 1, "native backpack slot missing");
+            ItemStack stack = equipment.getStackInSlot(0);
+            require(stack.isEmpty() || (session.backpack != null && session.backpack.matches(stack)
+                    && stack.is(backpack) && stack.getCount() == 1 && !stack.hasTag()), "refusing to extract or adopt foreign backpack");
+        }
+        if (player.containerMenu != player.inventoryMenu) player.closeContainer();
+        require(player.getMainHandItem().isEmpty() || (session.held != null && session.held.matches(player.getMainHandItem())),
+                "refusing to replace held item modified while closing menu");
+        session.menu = null;
+        active = session;
         ItemStack rod = new ItemStack(rodItem);
         player.setItemInHand(InteractionHand.MAIN_HAND, rod);
         var menu = new TackleBoxMenu(0, player.getInventory(), new TackleBoxContainer() {
@@ -70,23 +116,21 @@ public final class GameplaySpoilageProbe {
             exerciseCompost(player, produce, out);
             exerciseBobber(player, rod, menu, out);
         } else {
-            var handler = CuriosApi.getCuriosInventory(player).resolve().orElseThrow();
-            var slot = handler.getStacksHandler("better_backpack").orElseThrow();
-            require(slot.getStacks().getSlots() >= 1, "native backpack slot missing");
-            Item backpack = item("sophisticatedbackpacks:backpack");
-            ItemStack previous = slot.getStacks().getStackInSlot(0);
-            require(previous.isEmpty() || previous.is(backpack), "refusing to replace nonfixture backpack");
-            require(previous.isEmpty() || previous.getCount() == 1, "unexpected fixture backpack count");
+            ItemStack previous = equipment.getStackInSlot(0);
+            require(previous.isEmpty() || (session.backpack != null && session.backpack.matches(previous) && !previous.hasTag()),
+                    "native backpack changed after preflight");
             if (action.equals("rod-equipped")) {
                 if (previous.isEmpty()) {
-                    ItemStack remainder = slot.getStacks().insertItem(0, new ItemStack(backpack), false);
+                    ItemStack remainder = equipment.insertItem(0, new ItemStack(backpack), false);
                     require(remainder.isEmpty(), "native Curios backpack insertion rejected");
+                    session.backpack = new OwnedStack(equipment.getStackInSlot(0));
                 }
             } else if (!previous.isEmpty()) {
-                ItemStack extracted = slot.getStacks().extractItem(0, 1, false);
+                ItemStack extracted = equipment.extractItem(0, 1, false);
                 require(extracted.is(backpack) && extracted.getCount() == 1, "native Curios backpack extraction rejected");
+                session.backpack = null;
             }
-            boolean equipped = !slot.getStacks().getStackInSlot(0).isEmpty();
+            boolean equipped = !equipment.getStackInSlot(0).isEmpty();
             require(equipped == action.equals("rod-equipped"), "native equipment state mismatch");
             out.put("backpack_equipped", equipped); out.put("equipment_origin", "authored_fixture_native_curios_handler");
             out.put("equipment_slot", "better_backpack[0]");
@@ -96,6 +140,7 @@ public final class GameplaySpoilageProbe {
             tackleBox.use(player.level(), player, InteractionHand.MAIN_HAND);
             require(player.containerMenu instanceof TackleBoxMenu, "native tackle box did not open");
             var opened = (TackleBoxMenu) player.containerMenu;
+            session.menu = opened;
             opened.getSlot(TackleBoxContainer.ROD_SLOT).set(rod);
             opened.onPlaceRod(rod);
             var loaded = opened.getSlot(TackleBoxContainer.BAIT_SLOT).getItem();
@@ -106,8 +151,16 @@ public final class GameplaySpoilageProbe {
             out.put("human_pointer_reason", "Native menu/API fixture only; no physical or synthetic pointer interaction performed");
             player.containerMenu.broadcastChanges();
         }
+        session.held = new OwnedStack(player.getMainHandItem());
         player.inventoryMenu.broadcastChanges();
         return out;
+    }
+
+    @SubscribeEvent public static void logout(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (active != null && active.actor == event.getEntity()) active = null;
+    }
+    @SubscribeEvent public static void stopped(ServerStoppedEvent event) {
+        if (active != null && active.level.getServer() == event.getServer()) active = null;
     }
 
     private static void exerciseCompost(ServerPlayer player, Item produce, Map<String, Object> out) {

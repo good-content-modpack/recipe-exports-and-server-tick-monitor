@@ -103,10 +103,7 @@ public final class NativeDeviceBusWorldProbe {
             case "nativebus-remove-sticker"->{actor(p,s.a);phase(s,"callbacks");s.oldSticker=current(s.a,"create_sticker");s.oldStickerIds=ids(s.a,s.oldSticker);s.scanBaseline=s.a.scans;s.removedBaseline=s.a.removals;
                 NativeSystemsFixture.breakOwned(s.a.pose,s.a.sticker,"create:sticker");s.phase("wait_removed");}
             case "nativebus-remove-card-a"->{actor(p,s.a);phase(s,"removed");s.scanBaseline=s.a.scans;s.removedBaseline=s.a.removals;
-                List<String> before=slots(s.a.cards);ItemStack old=s.a.cards.getStackInSlot(s.a.slot).copy();ItemStack sim=s.a.cards.extractItem(s.a.slot,1,true);
-                NativeSystemsFixture.need(ItemStack.matches(old,sim)&&before.equals(slots(s.a.cards)),"native card extraction simulation mutated/rejected");
-                ItemStack extracted=s.a.cards.extractItem(s.a.slot,1,false);NativeSystemsFixture.need(ItemStack.matches(old,extracted)&&s.a.cards.getStackInSlot(s.a.slot).isEmpty(),"native card extraction conservation failed");
-                NativeSystemsFixture.need(s.a.pose.p.getInventory().getItem(s.a.pose.work).isEmpty(),"foreign extraction destination");s.a.pose.p.getInventory().setItem(s.a.pose.work,extracted);s.phase("wait_card_removed");}
+                removeCard(s.a);s.phase("wait_card_removed");}
             case "nativebus-finish"->{actor(p,s.a);phase(s,"done");NativeSystemsFixture.need(in.has("capture_complete")&&in.get("capture_complete").getAsBoolean(),"parent capture acknowledgement required before restoring poses");
                 NativeSystemsFixture.need(ready(s.a)&&ready(s.b)&&owners(s)&&bStable(s)&&motorStable(s.a)&&count(s.a,"wireless_card")==0&&count(s.a,"create_sticker")==0&&Collections.disjoint(allIds(s.a),s.a.cardIds)&&Collections.disjoint(allIds(s.a),s.oldStickerIds),"nativebus final composition drift; no pass or repair");close(s,false);}
             case "nativebus-abort"->close(s,true);
@@ -114,6 +111,42 @@ public final class NativeDeviceBusWorldProbe {
         }
         return report(s,true);
     }
+    private static void removeCard(Host host) {
+        var inventory = host.pose.p.getInventory();
+        int destination = host.pose.work;
+        NativeSystemsFixture.need(inventory.getItem(destination).isEmpty(), "foreign extraction destination");
+        var old = host.cards.getStackInSlot(host.slot).copy();
+        NativeSystemsFixture.need(old.is(NativeSystemsFixture.item(CARD).getItem()) && old.getCount() == 1,
+                "missing exact single fixture card at extraction source");
+        var before = slots(host.cards);
+        var simulated = host.cards.extractItem(host.slot, 1, true);
+        NativeSystemsFixture.need(ItemStack.matches(old, simulated) && before.equals(slots(host.cards)),
+                "native card extraction simulation mutated/rejected");
+        NativeSystemsFixture.need(inventory.getItem(destination).isEmpty(), "extraction destination changed during preflight");
+        var extracted = host.cards.extractItem(host.slot, 1, false);
+        if (!ItemStack.matches(old, extracted) || !host.cards.getStackInSlot(host.slot).isEmpty()
+                || !inventory.getItem(destination).isEmpty()) {
+            // Do not overwrite foreign inventory, even when a custom handler
+            // violates its simulation. Return the actual extracted item first.
+            if (!extracted.isEmpty()) {
+                var remainder = host.cards.insertItem(host.slot, extracted, false);
+                if (!remainder.isEmpty()) {
+                    if (inventory.getItem(destination).isEmpty()) inventory.setItem(destination, remainder);
+                    else {
+                        var player = host.pose.p;
+                        var recovery = new net.minecraft.world.entity.item.ItemEntity(player.serverLevel(),
+                                player.getX(), player.getY(), player.getZ(), remainder);
+                        recovery.setTarget(player.getUUID());
+                        NativeSystemsFixture.need(player.serverLevel().addFreshEntity(recovery), "card recovery entity rejected");
+                    }
+                }
+            }
+            throw new IllegalStateException("native card extraction conservation or destination check failed");
+        }
+        inventory.setItem(destination, extracted);
+        inventory.setChanged();
+    }
+
     private static void placeHost(Host h,boolean external){
         NativeSystemsFixture.place(h.pose,h.pos,"oc2r:computer",false);BlockEntity be=h.pose.p.serverLevel().getBlockEntity(h.pos);
         NativeSystemsFixture.need(be instanceof ComputerBlockEntity,"native computer absent");h.computer=(ComputerBlockEntity)be;

@@ -124,6 +124,7 @@ tasks.named("assemble") { dependsOn(stageRuntimeJar) }
 
 // Native-free support logic is executable by JUnit without loading the Forge adapter.
 val testSupportPure = sourceSets.create("testSupportPure")
+dependencies { add(testSupportPure.compileOnlyConfigurationName, "com.google.code.gson:gson:2.10") }
 sourceSets.test {
     compileClasspath += testSupportPure.output
     runtimeClasspath += testSupportPure.output

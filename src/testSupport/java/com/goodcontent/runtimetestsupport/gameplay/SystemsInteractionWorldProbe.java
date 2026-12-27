@@ -141,6 +141,8 @@ public final class SystemsInteractionWorldProbe {
             }
             case "systems-unseal-blocked" -> {
                 phase(s,"sealed_observed");
+                requireReleaseOpening(s);
+                need(p.getInventory().getItem(s.workSlot).isEmpty(),"fixture hand not empty");
                 // Closed radius-three native release neighborhood, entirely checked before any fill.
                 for(BlockPos q:BlockPos.betweenClosed(BASIN.offset(-3,-3,-3),BASIN.offset(3,3,3))) {
                     if(q.equals(BASIN))continue;
@@ -152,7 +154,6 @@ public final class SystemsInteractionWorldProbe {
                     need(s.level.setBlock(q,Blocks.STONE.defaultBlockState(),3),"denial blocker placement failed");
                     s.blockers.add(q.immutable());
                 }
-                need(p.getInventory().getItem(s.workSlot).isEmpty(),"fixture hand not empty");
                 p.getInventory().selected=s.workSlot; p.setShiftKeyDown(true);
                 try { use(p,BASIN,InteractionHand.MAIN_HAND); } finally {p.setShiftKeyDown(false);}
                 retreat(s);
@@ -253,9 +254,18 @@ public final class SystemsInteractionWorldProbe {
         return report(s,true);
     }
 
+    private static void requireReleaseOpening(Session s) {
+        BlockPos opening = BASIN.above();
+        need(s.level.hasChunkAt(opening) && s.level.getBlockState(opening).isAir(),
+                "blocked or unloaded basin release target " + opening);
+    }
+
     private static void start(Session s) {
         ServerPlayer p=s.player;
-        if(s.family("seals")) need(countPlayer(p,UPGRADE)==0,"fixture requires no preexisting upgrade stacks for an independent refund ledger");
+        if(s.family("seals")) {
+            requireReleaseOpening(s);
+            need(countPlayer(p,UPGRADE)==0,"fixture requires no preexisting upgrade stacks for an independent refund ledger");
+        }
         // Preflight only this independent family's footprint; default all retains the original sequence.
         List<BlockPos> centers=new ArrayList<>();
         if(s.family("seals")) centers.add(BASIN);

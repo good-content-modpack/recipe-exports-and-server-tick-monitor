@@ -3,6 +3,7 @@ package com.goodcontent.recipeexports;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -31,7 +32,9 @@ final class RuntimeSnapshotWriter {
         for (String name : FILES) {
             JsonObject document = documents.get(name);
             for (String key : List.of("snapshot_id", "generated_at", "world")) {
-                if (!completion.has(key) || !completion.get(key).equals(document.get(key))) {
+                JsonElement expected = completion.get(key);
+                JsonElement actual = document == null ? null : document.get(key);
+                if (!identity(expected) || !identity(actual) || !expected.equals(actual)) {
                     throw new IOException("Snapshot identity mismatch: " + name + "/" + key);
                 }
             }
@@ -45,13 +48,25 @@ final class RuntimeSnapshotWriter {
         writeAtomic(output.resolve("snapshot.json"), completion);
     }
 
+    private static boolean identity(JsonElement value) {
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
+                && !value.getAsString().isBlank();
+    }
+
     private static void writeAtomic(Path target, JsonObject value) throws IOException {
-        Path temporary = target.resolveSibling(target.getFileName() + ".tmp");
-        Files.writeString(temporary, GSON.toJson(value) + "\n", StandardCharsets.UTF_8);
+        Path temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".", ".tmp");
         try {
-            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException ignored) {
-            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            try (var writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
+                GSON.toJson(value, writer);
+                writer.write('\n');
+            }
+            try {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException ignored) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 }

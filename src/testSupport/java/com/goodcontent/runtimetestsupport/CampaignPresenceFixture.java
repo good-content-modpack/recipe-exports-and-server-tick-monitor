@@ -1,11 +1,13 @@
 package com.goodcontent.runtimetestsupport;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureOwner;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import org.apache.logging.log4j.LogManager;
@@ -26,10 +28,11 @@ import java.util.UUID;
 @Mod.EventBusSubscriber(modid = "better_runtime_test_support")
 public final class CampaignPresenceFixture {
     private static final int AUTHORED_TICKS = 36_000;
-    private static final Map<UUID, Prepared> prepared = new HashMap<>();
-    private static final Set<UUID> nonces = new HashSet<>();
-    private static final Set<UUID> seeded = new HashSet<>();
-    private record Prepared(UUID nonce, int x, int y, int z, boolean familiar) {}
+    private static Scope active;
+    private record Scope(MinecraftServer server, String run, Map<UUID, Prepared> prepared, Set<UUID> nonces, Set<UUID> seeded) {
+        Scope(MinecraftServer server, String run) { this(server, run, new HashMap<>(), new HashSet<>(), new HashSet<>()); }
+    }
+    private record Prepared(FixtureOwner owner, int x, int y, int z, boolean familiar) {}
     private CampaignPresenceFixture() {}
 
     @SubscribeEvent
@@ -60,12 +63,26 @@ public final class CampaignPresenceFixture {
         if (index < 1 || index > 3 || !fields[3].equals("SmokeClient" + index)
                 || !fields[3].equals(player.getGameProfile().getName()) || x != (index - 1) * 10_000 || y != 316 || z != 0
                 || !Set.of("inspect", "seed").contains(kind)) throw new IllegalStateException("campaign fixture scope mismatch");
-        if (player.server.getPlayerList().getPlayer(uuid) != player || !player.isAlive()
+        if (player.server.getPlayerList().getPlayer(uuid) != player || !player.isAlive() || !player.onGround()
+                || player.connection == null || !player.connection.connection.isConnected()
                 || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL
                 || !player.serverLevel().dimension().equals(Level.OVERWORLD)
                 || player.getBlockX() != x || player.getBlockY() != y || player.getBlockZ() != z
                 || !player.serverLevel().getBlockState(player.blockPosition().below()).is(Blocks.GRASS_BLOCK))
             throw new IllegalStateException("campaign history requires a grounded online living Survival player");
+
+        var scope = active;
+        if (scope != null && (scope.server() != player.server || !scope.run().equals(run)))
+            throw new IllegalStateException("campaign inspection cannot be replayed in another server or run");
+        boolean inspect = kind.equals("inspect");
+        Prepared prior = scope == null ? null : scope.prepared().get(uuid);
+        if (inspect) {
+            if (scope != null && (prior != null || scope.nonces().contains(nonce) || scope.prepared().size() >= 3))
+                throw new IllegalStateException("replayed or excessive campaign inspection");
+        } else if (prior == null || !prior.owner().matches(player, player.serverLevel(), run, nonce.toString())
+                || prior.x() != x || prior.y() != y || prior.z() != z || scope.seeded().contains(uuid)) {
+            throw new IllegalStateException("campaign seed missing matching live inspection or already consumed");
+        }
 
         // Exact public signatures, fail closed. No provider dependency or reflective private access.
         Class<?> dataClass = Class.forName("com.goodcontent.pillagerscouts.data.PillagerWorldData");
@@ -76,30 +93,31 @@ public final class CampaignPresenceFixture {
             .newInstance("minecraft:overworld", x, y, z);
         Method familiar = dataClass.getMethod("regionFamiliar", String.class, pointClass);
         boolean before = (Boolean) familiar.invoke(data, uuid.toString(), point);
-        if (kind.equals("inspect")) {
-            if (prepared.containsKey(uuid) || nonces.contains(nonce) || prepared.size() >= 3)
-                throw new IllegalStateException("replayed or excessive campaign inspection");
+        if (inspect) {
             if (index > 1 && before) throw new IllegalStateException("fresh campaign negative already has familiar history");
             consume(request, bridge, kind, nonce);
-            nonces.add(nonce);
-            prepared.put(uuid, new Prepared(nonce, x, y, z, before));
+            if (scope == null) active = scope = new Scope(player.server, run);
+            scope.nonces().add(nonce);
+            scope.prepared().put(uuid, new Prepared(new FixtureOwner(player, player.serverLevel(), run, nonce.toString()), x, y, z, before));
             LogManager.getLogger("CampaignPresenceFixture").info(
                 "BC_CAMPAIGN_PRESENCE_INSPECT run={} nonce={} uuid={} player={} dimension=minecraft:overworld x={} y={} z={} familiar={}",
                 run, nonce, uuid, fields[3], x, y, z, before);
             return;
         }
-        Prepared prior = prepared.get(uuid);
-        if (prior == null || !prior.nonce().equals(nonce) || prior.x() != x || prior.y() != y || prior.z() != z
-                || seeded.contains(uuid) || (index > 1 && before))
-            throw new IllegalStateException("campaign seed missing matching unfamiliar inspection or already consumed");
+        if (index > 1 && before) throw new IllegalStateException("campaign seed candidate already has familiar history");
         consume(request, bridge, kind, nonce);
-        seeded.add(uuid);
+        scope.seeded().add(uuid);
         Method record = dataClass.getMethod("recordPresence", String.class, pointClass);
         for (int tick = 0; tick < AUTHORED_TICKS; tick++) record.invoke(data, uuid.toString(), point);
         if (!(Boolean) familiar.invoke(data, uuid.toString(), point)) throw new IllegalStateException("authored campaign seed failed");
         LogManager.getLogger("CampaignPresenceFixture").info(
             "BC_CAMPAIGN_PRESENCE_SEEDED run={} nonce={} uuid={} player={} dimension=minecraft:overworld x={} y={} z={} before_inspect={} before_seed={} after=true authored_ticks=36000 history_origin=authored_fixture",
             run, nonce, uuid, fields[3], x, y, z, prior.familiar(), before);
+    }
+
+    @SubscribeEvent
+    public static void stopped(ServerStoppedEvent event) {
+        if (active != null && active.server() == event.getServer()) active = null;
     }
 
     private static void consume(Path request, Path bridge, String kind, UUID nonce) throws Exception {

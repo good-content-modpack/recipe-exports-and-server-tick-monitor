@@ -11,6 +11,6 @@
     "gameplay.BuriedSpawnerObservationMixin",
     "gameplay.NativeEngineObservationMixin",
     "gameplay.NativeCraterObservationMixin"],
-  "client": ["diagnostics.GameplayParticleMixin", "diagnostics.GameplayCutMixin", "diagnostics.GameplayCutDriverMixin"],
+  "client": ["diagnostics.GameplayParticleMixin", "diagnostics.GameplayCutMixin", "diagnostics.GameplayCutDriverMixin", "diagnostics.GameplayCutIdleReleaseMixin", "diagnostics.LifecycleClientPositionMixin"],
   "injectors": {"defaultRequire": 1}
 }

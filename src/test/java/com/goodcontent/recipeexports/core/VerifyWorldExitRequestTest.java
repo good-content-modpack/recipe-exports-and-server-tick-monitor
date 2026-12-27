@@ -138,6 +138,21 @@ class VerifyWorldExitRequestTest {
         }
     }
 
+    @Test void delayedDebugCallbackCannotRunOnAReplacementWithIdenticalAccountAndSavePath() throws Exception {
+        try (var f = new Fixture()) {
+            Object server = new Object(), level = new Object(), player = new Object();
+            var scheduled = identity(f, server, level, player);
+            var disconnects = new java.util.concurrent.atomic.AtomicInteger();
+            assertFalse(scheduled.runIfCurrent(identity(f, new Object(), level, player), disconnects::incrementAndGet));
+            assertFalse(scheduled.runIfCurrent(identity(f, server, new Object(), player), disconnects::incrementAndGet));
+            assertFalse(scheduled.runIfCurrent(identity(f, server, level, new Object()), disconnects::incrementAndGet));
+            assertFalse(scheduled.runIfCurrent(null, disconnects::incrementAndGet));
+            assertEquals(0, disconnects.get());
+            assertTrue(scheduled.runIfCurrent(identity(f, server, level, player), disconnects::incrementAndGet));
+            assertEquals(1, disconnects.get());
+        }
+    }
+
     @Test void removedStoragePropertiesCannotAuthorizeLifecycleExit() throws Exception {
         try (var f = new Fixture()) {
             var p = new HashMap<String,String>(); p.put("bc.pack_test.world", "verify");
@@ -167,5 +182,12 @@ class VerifyWorldExitRequestTest {
         assertTrue(source.contains("client.getSingleplayerServer() != server"));
         assertEquals(1, source.split("marker.setValue", -1).length - 1); // Existing SAVE only, no VERIFY marker mutation.
         assertTrue(source.contains("if (MODE.equals(\"save\")) marker.setValue(UUID.randomUUID().toString());"));
+        int capture = source.indexOf("var scheduled = actualIdentity(client)");
+        int enqueue = source.indexOf("server.execute(", capture);
+        int saveGate = source.indexOf("if (!scheduled.runIfCurrent(actualIdentity(client)", enqueue);
+        int saveDisconnect = source.indexOf("client.level.disconnect()", saveGate);
+        int saved = source.indexOf("BC_DEBUG_WORLD_SAVED", saveDisconnect);
+        assertTrue(capture >= 0 && capture < enqueue && enqueue < saveGate && saveGate < saveDisconnect && saveDisconnect < saved);
+        assertTrue(source.indexOf("original_client_session_changed", saved) > saved);
     }
 }

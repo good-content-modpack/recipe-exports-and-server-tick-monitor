@@ -9,18 +9,27 @@ import static org.junit.jupiter.api.Assertions.*;
 class DiagnosticSupportBoundaryTest {
     private static final Path ROOT = Path.of("src/testSupport/java/com/goodcontent/runtimetestsupport");
     private static final Path DRIVER = Path.of("mixin/diagnostics/GameplayCutDriverMixin.java");
+    private static final Path IDLE_RELEASE = Path.of("mixin/diagnostics/GameplayCutIdleReleaseMixin.java");
 
-    // A reviewed authored action, never a passive observer. Pin the entire hook body so that
-    // its single cancellation cannot migrate to another target, become unconditional, or write storage.
+    // Pin both hooks, including the exact idle call site and its mandatory native forwarding path.
     private static final String DRIVER_BODY = """
         {
             @Inject(method = "startDestroyBlock", at = @At("HEAD"), require = 1)
             private void bc$newTarget(BlockPos pos, Direction face, CallbackInfoReturnable<Boolean> ci) {
                 GameplayCutDriver.stop(Minecraft.getInstance());
             }
-            @Inject(method = "stopDestroyBlock", at = @At("HEAD"), cancellable = true, require = 1)
-            private void bc$authoredHold(CallbackInfo ci) {
-                if (GameplayCutDriver.suppressUnrelatedRelease()) ci.cancel();
+            @Inject(method = "stopDestroyBlock", at = @At("HEAD"), require = 1)
+            private void bc$nativeAbort(CallbackInfo ci) {
+                GameplayCutDriver.disarm();
+            }
+        }
+        """;
+    private static final String IDLE_BODY = """
+        {
+            @Redirect(method = "continueAttack(Z)V", at = @At(value = "INVOKE",
+                target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;stopDestroyBlock()V"), require = 1, allow = 1)
+            private void bc$idleRelease(MultiPlayerGameMode mode, boolean attacking) {
+                if (!GameplayCutDriver.suppressIdleRelease(mode, attacking)) mode.stopDestroyBlock();
             }
         }
         """;
@@ -52,49 +61,82 @@ class DiagnosticSupportBoundaryTest {
             assertFalse(source.contains(token), relative + ": " + token);
         String code = compact(source);
         assertFalse(code.contains(".setReturnValue("), relative + ": return override");
-        if (!driver) {
-            assertFalse(code.contains("cancellable=true"), relative + ": cancellable observer");
-            assertFalse(code.contains(".cancel("), relative + ": cancelling observer");
+        assertFalse(code.contains("cancellable=true"), relative + ": cancellable observer");
+        assertFalse(code.contains(".cancel("), relative + ": cancelling observer");
+        boolean idle = IDLE_RELEASE.equals(relative);
+        if (!driver && !idle) {
+            assertFalse(code.contains("GameplayCutDriver.suppressIdleRelease("), relative + ": redirected idle release outside driver");
+            if (relative.startsWith("mixin"))
+                assertFalse(code.contains("GameplayCutDriver."), relative + ": native cut driver hook outside its mixins");
             return;
         }
         assertTrue(code.contains("importnet.minecraft.client.multiplayer.MultiPlayerGameMode;"));
-        String declaration = "@Mixin(value=MultiPlayerGameMode.class,priority=2000)publicabstractclassGameplayCutDriverMixin";
+        String declaration = idle ? "@Mixin(Minecraft.class)publicabstractclassGameplayCutIdleReleaseMixin"
+                : "@Mixin(value=MultiPlayerGameMode.class,priority=2000)publicabstractclassGameplayCutDriverMixin";
         int start = code.indexOf(declaration);
         assertTrue(start >= 0, "driver must target the exact native client class and priority");
-        assertEquals(compact(DRIVER_BODY), code.substring(start + declaration.length()), "exact reviewed action only");
+        assertEquals(compact(idle ? IDLE_BODY : DRIVER_BODY), code.substring(start + declaration.length()), "exact reviewed action only");
     }
 
     private static void assertDriverGates(String source, String plugin) {
         String code = compact(source);
         assertTrue(code.contains(compact("""
-            private static boolean valid(Minecraft mc) {
-                return target != null && GameplayClientProbe.observing() && System.nanoTime() < deadline
+            private static boolean validInput(Minecraft mc, BlockPos pos) {
+                return GameplayClientProbe.observing()
                     && "debug".equals(System.getProperty("bc.pack_test.diagnostics.mode"))
-                    && run.equals(System.getProperty("bc.pack_test.diagnostics.run_id"))
-                    && nonce.equals(System.getProperty("bc.pack_test.gameplay_client.nonce"))
-                    && candidate.equals(System.getProperty("bc.pack_test.diagnostics.client_sha256"))
                     && mc.level != null && mc.level.dimension().equals(Level.OVERWORLD) && mc.getConnection() != null
-                    && mc.player != null && mc.player.isAlive() && player.equals(mc.player.getUUID())
+                    && mc.getConnection().getConnection().isConnected()
+                    && mc.player != null && mc.player.isAlive() && !mc.player.isUsingItem()
                     && mc.gameMode != null && mc.gameMode.getPlayerMode() == GameType.SURVIVAL && mc.screen == null
                     && !mc.options.keyAttack.isDown() && !mc.options.keyUse.isDown()
-                    && mc.player.getEyePosition().distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(target)) <= 36
-                    && mc.level.hasChunkAt(target);
+                    && mc.player.getEyePosition().distanceToSqr(net.minecraft.world.phys.Vec3.atCenterOf(pos)) <= 36
+                    && mc.level.hasChunkAt(pos) && mc.level.getWorldBorder().isWithinBounds(pos)
+                    && mc.level.mayInteract(mc.player, pos);
             }
-            """)), "all active/identity/reach/native-input/deadline gates remain conjunctive");
+            """)), "input gates must be conjunctive at start and while active");
         assertTrue(code.contains(compact("""
-            public static boolean suppressUnrelatedRelease() {
-                if (target == null) return false;
-                if (!valid(Minecraft.getInstance())) { clear(); return false; }
-                return true;
+            private static boolean matches(Minecraft mc, BlockPos pos, Run session) {
+                return session.player() == mc.player && session.level() == mc.level && session.connection() == mc.getConnection()
+                    && session.mode() == mc.gameMode && session.state() == mc.level.getBlockState(pos)
+                    && session.run().equals(System.getProperty("bc.pack_test.diagnostics.run_id"))
+                    && session.nonce().equals(System.getProperty("bc.pack_test.gameplay_client.nonce"))
+                    && session.candidate().equals(System.getProperty("bc.pack_test.diagnostics.client_sha256"));
+            }
+            """)), "exact live actor, mode, connection, candidate and target remain bound");
+        assertTrue(code.contains(compact("""
+            private static boolean valid(Minecraft mc) {
+                return target != null && System.nanoTime() < deadline && validInput(mc, target) && matches(mc, target, active);
+            }
+            public static void tick(Minecraft mc, long tick) {
+                if (target == null) return;
+                if (!valid(mc) || mc.level.getBlockState(target).isAir()) { stop(mc); return; }
+                if (tick <= lastTick) return;
+                lastTick = tick;
+                mc.gameMode.continueDestroyBlock(target, face);
+            }
+            public static boolean suppressIdleRelease(MultiPlayerGameMode mode, boolean attacking) {
+                Minecraft mc = Minecraft.getInstance();
+                return !attacking && active != null && active.mode() == mode && valid(mc);
             }
             """)));
         assertTrue(code.contains(compact("""
             public static void stop(Minecraft mc) {
-                boolean wasActive = target != null;
-                clear();
-                if (wasActive && mc.gameMode != null) mc.gameMode.stopDestroyBlock();
+                Run previous = active;
+                disarm();
+                if (previous != null && previous.mode() == mc.gameMode && previous.level() == mc.level
+                    && previous.connection() == mc.getConnection()) mc.gameMode.stopDestroyBlock();
             }
-            """)), "explicit stop clears before native release");
+            """)), "explicit stop disarms before native release and never acts on a new connection");
+        assertTrue(code.contains(compact("""
+            if (!validInput(mc, pos) || !matches(mc, pos, requested)) throw new IllegalStateException("held-cut binding drifted before start");
+            if (!mc.gameMode.startDestroyBlock(pos, direction)) throw new IllegalStateException("native held-cut start rejected");
+            target = pos.immutable(); face = direction; active = requested; lastTick = tick;
+            """)), "preflight must occur before native START; arming must occur after START");
+        assertTrue(code.contains(compact("""
+            if (!state.is(Blocks.OAK_LOG) && (species == null || !species.isValid()
+                || species.getFamily().getBranch().filter(state::is).isEmpty()))
+                throw new IllegalStateException("held-cut target is not the authored oak fixture");
+            """)));
         for (String guard : List.of("deadline = System.nanoTime() + 90_000_000_000L;",
                 "if (!Boolean.getBoolean(\"bc.pack_test.gameplay_client\") || mc.player == null",
                 "if (!pos.equals(new BlockPos(1_000_000, 316, 1_000_020)))",
@@ -109,6 +151,10 @@ class DiagnosticSupportBoundaryTest {
                 if (!requested || !"debug".equals(mode)) return false;
                 if ("net.minecraft.client.particle.ParticleEngine".equals(target))
                     return "com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayParticleMixin".equals(mixin);
+                if ("net.minecraft.client.Minecraft".equals(target))
+                    return "com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayCutIdleReleaseMixin".equals(mixin);
+                if ("net.minecraft.client.multiplayer.ClientPacketListener".equals(target))
+                    return "com.goodcontent.runtimetestsupport.mixin.diagnostics.LifecycleClientPositionMixin".equals(mixin);
                 return "net.minecraft.client.multiplayer.MultiPlayerGameMode".equals(target)
                     && Set.of("com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayCutMixin",
                         "com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayCutDriverMixin").contains(mixin);
@@ -164,6 +210,41 @@ class DiagnosticSupportBoundaryTest {
         assertFalse(Files.readString(ROOT.resolve("gameplay/WorldHooksInteractionWorldProbe.java")).contains("@Mixin("));
     }
 
+    @Test void ordinaryLootCleanupCannotMaterializeOrScatterAuthoredLoot() throws Exception {
+        String source = compact(Files.readString(ROOT.resolve("gameplay/StructureLootProbe.java")));
+        String guardedCleanup = compact("""
+            var failure = FixtureCleanup.attemptAll(null, this::closeMenu, () -> {
+                if (chest == null) return;
+                if (!level.hasChunkAt(pos) || level.getBlockEntity(pos) != chest)
+                    throw new IllegalStateException("refusing to remove replaced fixture chest");
+                chest.setLootTable(null, 0);
+                chest.clearContent();
+                if (!chest.isEmpty() || !level.setBlock(pos, original, 3))
+                    throw new IllegalStateException("could not remove empty owned fixture chest");
+                chest = null;
+            });
+            """);
+        assertTrue(source.contains(guardedCleanup));
+        assertEquals(source.indexOf("level.setBlock(pos,original,3)"), source.lastIndexOf("level.setBlock(pos,original,3)"));
+        assertFalse(source.contains("level.setBlock(pos,Blocks.AIR"));
+    }
+
+    @Test void lifecyclePositionWitnessOnlyObservesAppliedNativePackets() throws Exception {
+        var witness = Path.of("mixin/diagnostics/LifecycleClientPositionMixin.java");
+        String source = Files.readString(ROOT.resolve(witness));
+        assertBoundary(witness, source);
+        String declaration = compact("""
+            @Mixin(ClientPacketListener.class)
+            public abstract class LifecycleClientPositionMixin {
+                @Inject(method = "handleMovePlayer", at = @At("RETURN"), require = 1)
+                private void bc$observeAppliedPosition(ClientboundPlayerPositionPacket packet, CallbackInfo callback) {
+                    PlayerLifecycleClientProbe.positionApplied((ClientPacketListener) (Object) this);
+                }
+            }
+            """);
+        assertTrue(compact(source).endsWith(declaration));
+    }
+
     @Test void authoredHoldRemainsBoundAndOptIn() throws Exception {
         assertDriverGates(Files.readString(ROOT.resolve("gameplay/GameplayCutDriver.java")),
                 Files.readString(ROOT.resolve("diagnostics/NonfiniteRotationMixinPlugin.java")));
@@ -174,13 +255,21 @@ class DiagnosticSupportBoundaryTest {
         assertBoundary(DRIVER, driver);
         assertThrows(AssertionError.class, () -> assertBoundary(Path.of("mixin/diagnostics/GameplayCutMixin.java"), driver));
         for (String mutated : List.of(
-                driver.replace("if (GameplayCutDriver.suppressUnrelatedRelease()) ", ""),
+                driver.replace("GameplayCutDriver.disarm();", ""),
                 driver.replace("method = \"stopDestroyBlock\"", "method = \"continueDestroyBlock\""),
                 driver.replace("method = \"startDestroyBlock\"", "method = \"startDestroyBlock\", cancellable = true"),
-                driver.replace("ci.cancel();", "ci.cancel(); ci.cancel();"),
-                driver.replace("ci.cancel();", "ci.setReturnValue(false);"),
-                driver.replace("ci.cancel();", "inventory.setStackInSlot(0, stack); ci.cancel();")))
+                driver.replace("GameplayCutDriver.disarm();", "ci.cancel();"),
+                driver.replace("GameplayCutDriver.disarm();", "ci.setReturnValue(false);"),
+                driver.replace("GameplayCutDriver.disarm();", "inventory.setStackInSlot(0, stack);")))
             assertThrows(AssertionError.class, () -> assertBoundary(DRIVER, mutated));
+        String idle = Files.readString(ROOT.resolve(IDLE_RELEASE));
+        assertBoundary(IDLE_RELEASE, idle);
+        assertThrows(AssertionError.class, () -> assertBoundary(Path.of("mixin/diagnostics/GameplayCutMixin.java"), idle));
+        for (String mutated : List.of(idle.replace("!GameplayCutDriver.suppressIdleRelease(mode, attacking)", "true"),
+                idle.replace("mode.stopDestroyBlock();", "return;"),
+                idle.replace("continueAttack(Z)V", "tick()V"),
+                idle.replace("require = 1, allow = 1", "require = 0")))
+            assertThrows(AssertionError.class, () -> assertBoundary(IDLE_RELEASE, mutated));
         assertThrows(AssertionError.class, () -> assertBoundary(Path.of("GameplaySpoilageProbe.java"), "inventory.setStackInSlot(0, stack);"));
         assertBoundary(Path.of("gameplay/ColonyWorldProbe.java"), "apiary.getBeeItems().setStackInSlot(0, species.toStack(ItemsRegistration.QUEEN.get()));");
         assertThrows(AssertionError.class, () -> assertBoundary(Path.of("gameplay/ColonyWorldProbe.java"), "apiary.getBeeItems().setStackInSlot(0, species.toStack(ItemsRegistration.QUEEN.get())); inventory.setStackInSlot(0, stack);"));
@@ -199,7 +288,8 @@ class DiagnosticSupportBoundaryTest {
         String plugin = Files.readString(ROOT.resolve("diagnostics/NonfiniteRotationMixinPlugin.java"));
         for (String guard : List.of("target != null", "GameplayClientProbe.observing()", "System.nanoTime() < deadline",
                 "mc.gameMode.getPlayerMode() == GameType.SURVIVAL", "<= 36", "90_000_000_000L",
-                "if (target == null) return false;", "clear();"))
+                "!attacking", "disarm();", "!mc.options.keyAttack.isDown()", "mc.level.mayInteract(mc.player, pos)",
+                "!validInput(mc, pos) || !matches(mc, pos, requested)", "mc.gameMode.startDestroyBlock(pos, direction)"))
             assertThrows(AssertionError.class, () -> assertDriverGates(driver.replace(guard, "true"), plugin), guard);
         assertThrows(AssertionError.class, () -> assertDriverGates(driver, plugin.replace("if (!enabled) return false;", "")));
         assertThrows(AssertionError.class, () -> assertDriverGates(driver, plugin.replace("!requested ||", "")));

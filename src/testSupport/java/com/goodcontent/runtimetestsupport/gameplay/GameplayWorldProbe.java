@@ -37,6 +37,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.Block;
+import net.minecraftforge.event.server.ServerStoppedEvent;
+import net.minecraftforge.event.server.ServerAboutToStartEvent;
+import net.minecraft.world.level.storage.LevelResource;
+import com.goodcontent.runtimetestsupport.fixture.DisposableProbeWorld;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -50,9 +56,31 @@ public final class GameplayWorldProbe {
     private static final int CORE = 1_000_000;
     private static final String[] PALETTE = {"sacred", "wicked", "arcane", "aerial", "aqueous", "earthen", "infernal", "tempo"};
     private static final String[] FEATURES = {"minecraft:patch_berry_bush", "fruitsdelight:blueberry_bush", "fruitsdelight:cranberry_bush", "ars_nouveau:patch_berry"};
-    private static final List<BlockPos> bushes = new ArrayList<>();
+    private record FieldFixture(ServerPlayer actor, ServerLevel level, String run, String nonce, BlockPos bush, Block expected) {}
+    private static FieldFixture fieldFixture;
     private static int sequence;
     private GameplayWorldProbe() {}
+    private static DisposableProbeWorld disposable;
+    private static net.minecraft.server.MinecraftServer owner;
+
+    @SubscribeEvent
+    public static void starting(ServerAboutToStartEvent event) throws Exception {
+        if (!Boolean.getBoolean("bc.pack_test.gameplay_world") || !event.getServer().isDedicatedServer()) return;
+        String nonce = System.getProperty("bc.pack_test.gameplay_world.nonce", "");
+        var server = event.getServer();
+        Path world = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+        if (!world.getFileName().toString().equals("probe-" + nonce)) return;
+        disposable = DisposableProbeWorld.claim(server.getServerDirectory().toPath(), world,
+                System.getProperty("bc.pack_test.diagnostics.run_id", ""), nonce);
+        owner = server;
+        sequence = 0;
+    }
+
+    @SubscribeEvent
+    public static void stopped(ServerStoppedEvent event) {
+        if (fieldFixture != null && fieldFixture.level().getServer() == event.getServer()) fieldFixture = null;
+        if (owner == event.getServer()) { owner = null; disposable = null; }
+    }
     @SubscribeEvent
     public static void tick(TickEvent.PlayerTickEvent event) throws Exception {
         if (!Boolean.getBoolean("bc.pack_test.gameplay_world") || event.phase != TickEvent.Phase.END
@@ -72,21 +100,28 @@ public final class GameplayWorldProbe {
         int next = input.get("sequence").getAsInt();
         String label = input.get("label").getAsString();
         boolean lifecycleObservation = input.get("action").getAsString().equals("lifecycle-observe");
-        boolean colonyReturn = input.get("action").getAsString().equals("bees-return")
-                && Math.abs(player.getX() - (CORE - 512)) < 2 && Math.abs(player.getZ() - CORE) < 2
+        boolean returnAction = input.get("action").getAsString().equals("bees-return");
+        boolean colonyReturn = Math.abs(player.getX() - (CORE - 512)) < 2 && Math.abs(player.getZ() - CORE) < 2
                 && Math.abs(player.getY() - 316) < 4 && player.serverLevel().dimension().equals(Level.OVERWORLD)
                 && player.isAlive() && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
         if (!"bc.gameplay_world_request.v1".equals(input.get("schema").getAsString()) || !run.equals(input.get("run").getAsString())
                 || !nonce.equals(input.get("nonce").getAsString())
                 || !System.getProperty("bc.pack_test.diagnostics.client_sha256", "").equals(input.get("client_sha256").getAsString())
                 || !System.getProperty("bc.pack_test.diagnostics.server_sha256", "").equals(input.get("server_sha256").getAsString()) || next <= sequence || !label.matches("[A-Za-z0-9_.-]{1,80}")
-                || (!(lifecycleObservation || colonyReturn) && (!player.serverLevel().dimension().equals(Level.OVERWORLD) || !player.isAlive()
-                || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL
-                || Math.abs(player.getX() - CORE) > 128 || Math.abs(player.getZ() - CORE) > 128 || Math.abs(player.getY() - 316) > 32)))
+                || (returnAction ? !colonyReturn : (!lifecycleObservation && (!player.serverLevel().dimension().equals(Level.OVERWORLD)
+                || !player.isAlive() || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL
+                || Math.abs(player.getX() - CORE) > 128 || Math.abs(player.getZ() - CORE) > 128 || Math.abs(player.getY() - 316) > 32))))
             throw new IllegalStateException("gameplay world request identity/scope/replay mismatch");
+        String action = input.get("action").getAsString();
+        // Native callbacks can write outside a block journal or persist copied stacks at autosave.
+        // Never even begin these operations in a reusable world; a crash abandons the entire fixture.
+        if (action.startsWith("plant-stock-") || action.startsWith("emi-") || action.startsWith("lifecycle-")
+                || WorldHooksInteractionWorldProbe.ACTIONS.contains(action)) {
+            if (owner != player.server || disposable == null) throw new IllegalStateException("Requires a disposable gameplay world");
+            disposable.requireOwned(player.server.getWorldPath(LevelResource.ROOT), run, nonce);
+        }
         String stem = "gameplay-world-" + next + "-" + label;
         Files.move(request, root.resolve(stem + ".consumed")); sequence = next;
-        String action = input.get("action").getAsString();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("schema", "bc.gameplay_world_observation.v1"); result.put("run", run); result.put("nonce", nonce);
         Map<String, String> binding = new LinkedHashMap<>();
@@ -108,12 +143,7 @@ public final class GameplayWorldProbe {
         else if (WorldHooksInteractionWorldProbe.ACTIONS.contains(action)) result.put("native_probe", WorldHooksInteractionWorldProbe.run(player,input));
         else switch (action) {
             case "empty-hand" -> {
-                int empty = -1;
-                for (int slot = 0; slot < 9; slot++) if (player.getInventory().getItem(slot).isEmpty()) { empty = slot; break; }
-                if (empty < 0) throw new IllegalStateException("fixture needs empty hotbar slot; no foreign item is discarded");
-                player.getInventory().selected = empty;
-                player.connection.send(new net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket(empty));
-                result.put("authored_selected_empty_slot", empty);
+                result.put("authored_selected_empty_slot", selectEmptyWorkSlot(player));
             }
             case "lifecycle-start", "lifecycle-kill", "lifecycle-observe", "lifecycle-cancel-negative", "lifecycle-finish" -> result.put("native_probe", PlayerLifecycleInteractionProbe.run(player, input));
             case "emi-inputs-empty", "emi-inputs-full" -> result.put("native_probe", EmiWorldProbe.inputs(player, action.equals("emi-inputs-full")));
@@ -191,15 +221,17 @@ public final class GameplayWorldProbe {
         var level = player.serverLevel();
         var chunk = new net.minecraft.world.level.ChunkPos(new BlockPos(CORE + 48, 316, CORE));
         var origin = new BlockPos(chunk.getMiddleBlockX(), 316, chunk.getMiddleBlockZ());
-        bushes.clear();
+        var feature = level.registryAccess().registryOrThrow(Registries.CONFIGURED_FEATURE).get(new ResourceLocation(FEATURES[index]));
+        if (feature == null || !(feature.feature() instanceof WildBushField)) throw new IllegalStateException("candidate missing configured WildBushField " + FEATURES[index]);
+        if (fieldFixture != null) requireField(player);
+        fieldFixture = null;
+        List<BlockPos> bushes = new ArrayList<>();
         // Selected supported source policy: 47x47 sparse field,30..42 bushes. Author
         // complete ground around the native decoration-chunk centre, not the old29x29 patch.
         for (int x = -24; x <= 24; x++) for (int z = -24; z <= 24; z++) {
             level.setBlock(origin.offset(x, -1, z), Blocks.GRASS_BLOCK.defaultBlockState(), 3);
             for (int y = 0; y <= 3; y++) level.setBlock(origin.offset(x, y, z), Blocks.AIR.defaultBlockState(), 3);
         }
-        var feature = level.registryAccess().registryOrThrow(Registries.CONFIGURED_FEATURE).get(new ResourceLocation(FEATURES[index]));
-        if (feature == null || !(feature.feature() instanceof WildBushField)) throw new IllegalStateException("candidate missing configured WildBushField " + FEATURES[index]);
         // Fixed real native RNG seed5120 gives rarity128 roll0 then target33. This is an
         // authored positive native configured-feature fixture, NOT a world-seed reroll.
         // Never stub the RNG or retry placement until success.
@@ -210,6 +242,7 @@ public final class GameplayWorldProbe {
         for (int x = -24; x <= 24; x++) for (int z = -24; z <= 24; z++) {
             BlockPos pos = origin.offset(x, 0, z); var state = level.getBlockState(pos);
             if (!WildBushes.isBush(state)) continue;
+            if (Math.abs(x) > 23 || Math.abs(z) > 23) throw new IllegalStateException("native bush escaped the 47x47 field at " + pos);
             bushes.add(pos);
             for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
                 if ((dx != 0 || dz != 0) && WildBushes.isBush(level.getBlockState(pos.offset(dx, 0, dz)))) throw new IllegalStateException("native field became dense hedge");
@@ -223,28 +256,66 @@ public final class GameplayWorldProbe {
         // Authored camera pedestal is outside the field footprint, not fabricated bush geometry.
         BlockPos pedestal = origin.offset(0, 2, 25); level.setBlock(pedestal, Blocks.GLASS.defaultBlockState(), 3);
         player.teleportTo(level, pedestal.getX() + .5, pedestal.getY() + 1, pedestal.getZ() + .5, 180, 12);
+        BlockPos first = bushes.get(0);
+        fieldFixture = new FieldFixture(player, level, System.getProperty("bc.pack_test.diagnostics.run_id"),
+                System.getProperty("bc.pack_test.gameplay_world.nonce"), first, level.getBlockState(first).getBlock());
     }
+
+    private static FieldFixture requireField(ServerPlayer player) {
+        FieldFixture field = fieldFixture;
+        if (field == null || field.actor() != player || field.level() != player.serverLevel()
+                || !field.run().equals(System.getProperty("bc.pack_test.diagnostics.run_id"))
+                || !field.nonce().equals(System.getProperty("bc.pack_test.gameplay_world.nonce"))
+                || !field.level().hasChunkAt(field.bush()) || !field.level().getBlockState(field.bush()).is(field.expected()))
+            throw new IllegalStateException("native field actor/world/target no longer belongs to this fixture");
+        return field;
+    }
+
+    private static int selectEmptyWorkSlot(ServerPlayer player) {
+        int selected = player.getInventory().selected;
+        if (player.getInventory().getItem(selected).isEmpty()) return selected;
+        for (int slot = 0; slot < 9; slot++) if (player.getInventory().getItem(slot).isEmpty()) {
+            selectSlot(player, slot);
+            return slot;
+        }
+        throw new IllegalStateException("fixture needs empty hotbar slot; no foreign item is discarded");
+    }
+
+    private static void selectSlot(ServerPlayer player, int slot) {
+        player.getInventory().selected = slot;
+        player.connection.send(new net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket(slot));
+    }
+
     private static void harvest(ServerPlayer player, Map<String, Object> result) {
-        if (bushes.isEmpty()) throw new IllegalStateException("harvest requires same-process native field");
-        var level = player.serverLevel(); var pos = bushes.get(0); var state = WildBushes.mature(level.getBlockState(pos));
-        level.setBlock(pos, state, 3);
-        level.setBlock(pos.above(2), Blocks.LIGHT.defaultBlockState(), 3); // authored invisible growth light, no clock override
-        result.put("growth_light_origin", "authored_fixture_native_light_block_y318");
-        player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
-        player.teleportTo(level, pos.getX() + .5, pos.getY(), pos.getZ() + 2.5, 180, 26);
-        var area = new AABB(pos).inflate(2); int before = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area).stream().mapToInt(e -> e.getItem().getCount()).sum();
-        var interaction = player.gameMode.useItemOn(player, level, ItemStack.EMPTY, InteractionHand.MAIN_HAND,
-                new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false));
-        var after = level.getBlockState(pos);
-        int dropped = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area).stream().mapToInt(e -> e.getItem().getCount()).sum() - before;
-        if (after.equals(state) || !after.is(state.getBlock()) || dropped < 1 || dropped > 3) throw new IllegalStateException("native bush harvest failed/yield " + dropped);
-        result.put("native_interaction", interaction.toString()); result.put("before", state.toString()); result.put("after", after.toString()); result.put("native_dropped_count", dropped);
-        result.put("shape_before", state.getShape(level, pos).toAabbs().toString()); result.put("shape_after", after.getShape(level, pos).toAabbs().toString());
-        if (!state.getShape(level, pos).toAabbs().equals(after.getShape(level, pos).toAabbs())) throw new IllegalStateException("harvest changed bush geometry");
+        var field = requireField(player);
+        var level = field.level(); var pos = field.bush(); var state = WildBushes.mature(level.getBlockState(pos));
+        var light = level.getBlockState(pos.above(2));
+        if (!light.isAir() && !light.is(Blocks.LIGHT)) throw new IllegalStateException("foreign block at fixture growth light");
+        int selected = player.getInventory().selected;
+        boolean completed = false;
+        try {
+            selectEmptyWorkSlot(player);
+            level.setBlock(pos, state, 3);
+            level.setBlock(pos.above(2), Blocks.LIGHT.defaultBlockState(), 3); // authored invisible growth light, no clock override
+            result.put("growth_light_origin", "authored_fixture_native_light_block_y318");
+            player.teleportTo(level, pos.getX() + .5, pos.getY(), pos.getZ() + 2.5, 180, 26);
+            var area = new AABB(pos).inflate(2); int before = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area).stream().mapToInt(e -> e.getItem().getCount()).sum();
+            var interaction = player.gameMode.useItemOn(player, level, ItemStack.EMPTY, InteractionHand.MAIN_HAND,
+                    new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false));
+            var after = level.getBlockState(pos);
+            int dropped = level.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, area).stream().mapToInt(e -> e.getItem().getCount()).sum() - before;
+            if (after.equals(state) || !after.is(state.getBlock()) || dropped < 1 || dropped > 3) throw new IllegalStateException("native bush harvest failed/yield " + dropped);
+            result.put("native_interaction", interaction.toString()); result.put("before", state.toString()); result.put("after", after.toString()); result.put("native_dropped_count", dropped);
+            result.put("shape_before", state.getShape(level, pos).toAabbs().toString()); result.put("shape_after", after.getShape(level, pos).toAabbs().toString());
+            if (!state.getShape(level, pos).toAabbs().equals(after.getShape(level, pos).toAabbs())) throw new IllegalStateException("harvest changed bush geometry");
+            completed = true;
+        } finally {
+            if (!completed && player.getInventory().selected != selected) selectSlot(player, selected);
+        }
     }
     private static void regrow(ServerPlayer player, Map<String, Object> result) {
-        if (bushes.isEmpty()) throw new IllegalStateException("regrowth requires same-process native field");
-        var level = player.serverLevel(); var pos = bushes.get(0); var before = level.getBlockState(pos); var mature = WildBushes.mature(before);
+        var field = requireField(player);
+        var level = field.level(); var pos = field.bush(); var before = level.getBlockState(pos); var mature = WildBushes.mature(before);
         int calls = 0;
         for (; calls < 300 && !level.getBlockState(pos).equals(mature); calls++)
             before.getBlock().randomTick(level.getBlockState(pos), level, pos, RandomSource.create(calls));
@@ -276,14 +347,25 @@ public final class GameplayWorldProbe {
     }
     private static void chopping(ServerPlayer player, boolean dynamic, Map<String, Object> result) {
         var level = player.serverLevel(); var pos = new BlockPos(CORE, 316, CORE + 20);
-        level.setBlock(pos.below(), Blocks.GRASS_BLOCK.defaultBlockState(), 3);
-        if (dynamic) {
-            var species = Species.REGISTRY.get(new ResourceLocation("dynamictrees:apple_oak"));
-            if (!species.isValid()) throw new IllegalStateException("actual DynamicTrees apple_oak missing");
-            species.placeRootyDirtBlock(level, pos.below(), 15);
-            species.getFamily().getBranch().orElseThrow().setRadius(level, pos, 4, Direction.DOWN, 3);
-        } else level.setBlock(pos, Blocks.OAK_LOG.defaultBlockState(), 3);
-        player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(dynamic ? Items.DIAMOND_AXE : Items.WOODEN_AXE));
+        var species = dynamic ? Species.REGISTRY.get(new ResourceLocation("dynamictrees:apple_oak")) : null;
+        if (dynamic && (species == null || !species.isValid() || species.getFamily().getBranch().isEmpty()))
+            throw new IllegalStateException("actual DynamicTrees apple_oak missing");
+        if (!level.hasChunkAt(pos) || level.getBlockEntity(pos) != null || level.getBlockEntity(pos.below()) != null)
+            throw new IllegalStateException("foreign or unloaded chopping target");
+        int originalSlot = player.getInventory().selected;
+        int work = selectEmptyWorkSlot(player);
+        try {
+            level.setBlock(pos.below(), Blocks.GRASS_BLOCK.defaultBlockState(), 3);
+            if (dynamic) {
+                species.placeRootyDirtBlock(level, pos.below(), 15);
+                species.getFamily().getBranch().orElseThrow().setRadius(level, pos, 4, Direction.DOWN, 3);
+            } else level.setBlock(pos, Blocks.OAK_LOG.defaultBlockState(), 3);
+            if (!player.getInventory().getItem(work).isEmpty()) throw new IllegalStateException("chopping work slot changed during setup");
+            player.getInventory().setItem(work, new ItemStack(dynamic ? Items.DIAMOND_AXE : Items.WOODEN_AXE));
+        } catch (RuntimeException | Error failure) {
+            selectSlot(player, originalSlot);
+            throw failure;
+        }
         player.teleportTo(level, pos.getX() + .5, 316, pos.getZ() + 3.5, 180, 20.5f);
         result.put("target", List.of(pos.getX(), pos.getY(), pos.getZ())); result.put("state", level.getBlockState(pos).toString());
         result.put("shape", level.getBlockState(pos).getShape(level, pos).toAabbs().toString());

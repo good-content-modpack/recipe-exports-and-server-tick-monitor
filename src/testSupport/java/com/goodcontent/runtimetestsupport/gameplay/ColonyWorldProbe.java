@@ -9,20 +9,52 @@ import com.accbdd.complicated_bees.block.entity.BeeNestBlockEntity;
 import com.accbdd.complicated_bees.registry.BlocksRegistration;
 import com.accbdd.complicated_bees.registry.ItemsRegistration;
 import com.accbdd.complicated_bees.registry.SpeciesRegistration;
+import com.goodcontent.recipeexports.RecipeGraphMod;
+import com.goodcontent.runtimetestsupport.fixture.FixtureAsset;
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureOwner;
 import com.goodcontent.visibleforaging.compat.bees.ColonyActivity;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraftforge.event.server.ServerStoppingEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Authored real native colonies, not a replacement activity predicate or pollination test. */
+@Mod.EventBusSubscriber(modid = "better_runtime_test_support")
 public final class ColonyWorldProbe {
     public static final BlockPos POS = new BlockPos(1_000_008, 316, 1_000_000);
-    private static String state;
-    private static String requestedSpecies = "complicated_bees:forest";
-    private static final java.util.ArrayList<BlockPos> dense = new java.util.ArrayList<>();
+    private static final BlockPos FLOWER = POS.north();
+    private static Session active;
+    private static final class Session {
+        final ServerLevel level;
+        final FixtureOwner owner;
+        final Map<BlockPos, OwnedCell> cells = new LinkedHashMap<>();
+        String state, requestedSpecies;
+        Session(ServerPlayer player, String state, String species) {
+            level = player.serverLevel();
+            owner = new FixtureOwner(player, level, run(), nonce());
+            this.state = state;
+            requestedSpecies = species;
+        }
+    }
+    private record OwnedCell(FixtureAsset<BlockEntity, BlockState> asset) {
+        BlockEntity entity() { return asset.instance(); }
+        boolean matches(ServerLevel level, BlockPos pos) {
+            return level.hasChunkAt(pos) && asset.matches(level.getBlockEntity(pos), level.getBlockState(pos), (a, b) -> a == b);
+        }
+    }
+    private static String run() { return System.getProperty("bc.pack_test.diagnostics.run_id"); }
+    private static String nonce() { return System.getProperty("bc.pack_test.gameplay_world.nonce"); }
     private ColonyWorldProbe() {}
     public static Map<String, Object> setup(ServerPlayer p, String kind) {
         return setup(p, kind, "complicated_bees:forest");
@@ -32,34 +64,90 @@ public final class ColonyWorldProbe {
             throw new IllegalStateException("unknown colony fixture");
         Species selected = kind.equals("occupied-nest") || kind.equals("active-apiary") ? selectedSpecies(speciesId) : Species.INVALID;
         var level = p.serverLevel();
-        for (var extra : dense) level.setBlock(extra, Blocks.AIR.defaultBlockState(), 3);
-        dense.clear();
-        if (state == null && !level.getBlockState(POS).isAir()) throw new IllegalStateException("colony fixture would replace foreign block");
-        level.setBlock(POS, Blocks.AIR.defaultBlockState(), 3);
-        level.setBlock(POS.north(), Blocks.AIR.defaultBlockState(), 3);
-        state = kind;
-        requestedSpecies = kind.equals("occupied-nest") || kind.equals("active-apiary") ? speciesId : "invalid";
-        if (kind.equals("clear")) return Map.of("cleared", true);
-        if (kind.endsWith("nest")) {
-            level.setBlock(POS, BlocksRegistration.BEE_NEST.get().defaultBlockState(), 3);
-            var nest = (BeeNestBlockEntity) level.getBlockEntity(POS);
-            var species = kind.equals("occupied-nest") ? selected : Species.INVALID;
-            if (kind.equals("occupied-nest") && species == Species.INVALID) throw new IllegalStateException("native forest species missing");
-            nest.setSpecies(species); nest.setChanged();
-            level.sendBlockUpdated(POS, level.getBlockState(POS), level.getBlockState(POS), 3);
-        } else {
-            level.setBlock(POS, BlocksRegistration.APIARY.get().defaultBlockState(), 3);
-            var apiary = (ApiaryBlockEntity) level.getBlockEntity(POS);
-            if (kind.equals("active-apiary")) {
-                level.setBlock(POS.north(), Blocks.DANDELION.defaultBlockState(), 3);
-                var species = selected;
-                if (species == Species.INVALID) throw new IllegalStateException("native forest species missing");
-                apiary.getBeeItems().setStackInSlot(0, species.toStack(ItemsRegistration.QUEEN.get()));
-                apiary.getLogic().setLevel(level); apiary.getLogic().rebuildFlowerCache(); apiary.getLogic().checkConditions();
-            }
+        Session previous = active;
+        boolean clear = kind.equals("clear");
+        if (previous != null) {
+            requireOwner(previous, p);
+            previous.cells.forEach((pos, cell) -> {
+                if (!cell.matches(level, pos)) throw new IllegalStateException("owned colony footprint changed at " + pos);
+            });
         }
-        p.teleportTo(level, POS.getX() + .5, 316, POS.getZ() + 5.5, 180, 5);
-        return observe(p);
+        if (!clear) {
+            if (previous == null || !previous.cells.containsKey(POS)) requireAir(level, POS);
+            if (kind.equals("active-apiary") && (previous == null || !previous.cells.containsKey(FLOWER))) requireAir(level, FLOWER);
+        }
+        if (previous != null) {
+            var failure = remove(previous, List.copyOf(previous.cells.keySet()), null);
+            if (failure != null) throw failure;
+            active = null;
+        }
+        if (clear) return Map.of("cleared", true);
+        var current = new Session(p, kind, selected == Species.INVALID ? "invalid" : speciesId);
+        try {
+            if (kind.endsWith("nest")) {
+                var nest = (BeeNestBlockEntity) place(current, POS, BlocksRegistration.BEE_NEST.get().defaultBlockState());
+                nest.setSpecies(selected); nest.setChanged();
+                level.sendBlockUpdated(POS, level.getBlockState(POS), level.getBlockState(POS), 3);
+            } else {
+                var apiary = (ApiaryBlockEntity) place(current, POS, BlocksRegistration.APIARY.get().defaultBlockState());
+                if (kind.equals("active-apiary")) {
+                    place(current, FLOWER, Blocks.DANDELION.defaultBlockState());
+                    var species = selected;
+                    apiary.getBeeItems().setStackInSlot(0, species.toStack(ItemsRegistration.QUEEN.get()));
+                    apiary.getLogic().setLevel(level); apiary.getLogic().rebuildFlowerCache(); apiary.getLogic().checkConditions();
+                }
+            }
+            active = current;
+            p.teleportTo(level, POS.getX() + .5, 316, POS.getZ() + 5.5, 180, 5);
+            return observe(p);
+        } catch (RuntimeException failure) {
+            active = null;
+            throw remove(current, List.copyOf(current.cells.keySet()), failure);
+        }
+    }
+
+    private static void requireOwner(Session session, ServerPlayer p) {
+        if (session == null || !session.owner.matches(p, p.serverLevel(), run(), nonce()))
+            throw new IllegalStateException("no owned colony fixture for this actor, level and run");
+    }
+
+    private static BlockEntity requireColony(Session s, ServerPlayer p) {
+        requireOwner(s, p);
+        var cell = s.cells.get(POS);
+        if (cell == null || cell.entity() == null || !cell.matches(s.level, POS))
+            throw new IllegalStateException("original colony block entity no longer present");
+        return cell.entity();
+    }
+
+    private static void requireAir(ServerLevel level, BlockPos pos) {
+        if (!level.hasChunkAt(pos) || !level.getBlockState(pos).isAir() || level.getBlockEntity(pos) != null)
+            throw new IllegalStateException("colony fixture would replace a foreign or unloaded cell at " + pos);
+    }
+
+    private static BlockEntity place(Session s, BlockPos pos, BlockState state) {
+        requireAir(s.level, pos);
+        if (!s.level.setBlock(pos, state, 3) || s.level.getBlockState(pos) != state)
+            throw new IllegalStateException("colony fixture placement failed at " + pos);
+        var entity = s.level.getBlockEntity(pos);
+        s.cells.put(pos, new OwnedCell(new FixtureAsset<>(entity, state)));
+        return entity;
+    }
+
+    private static RuntimeException remove(Session s, List<BlockPos> positions, RuntimeException failure) {
+        return FixtureCleanup.restoreReverse(failure, positions, pos -> {
+            var cell = s.cells.get(pos);
+            if (!cell.matches(s.level, pos)) throw new IllegalStateException("refusing to remove replaced colony fixture cell " + pos);
+            if (!s.level.setBlock(pos, Blocks.AIR.defaultBlockState(), 3)) throw new IllegalStateException("colony fixture cleanup failed at " + pos);
+            s.cells.remove(pos);
+        });
+    }
+
+    @SubscribeEvent public static void stopping(ServerStoppingEvent event) {
+        Session current = active;
+        if (current == null || current.level.getServer() != event.getServer()) return;
+        active = null;
+        var failure = remove(current, List.copyOf(current.cells.keySet()), null);
+        if (failure != null) RecipeGraphMod.LOGGER.error("Owned colony could not be fully restored before save; preserving unproven cells", failure);
     }
     private static Species selectedSpecies(String id) {
         if (!List.of("complicated_bees:forest", "complicated_bees:plains").contains(id))
@@ -70,20 +158,22 @@ public final class ColonyWorldProbe {
     }
     /** Existing native block entity, native setter/factory only; never edits genes or eligibility. */
     public static Map<String, Object> changeSpecies(ServerPlayer p, String id) {
-        if (state == null || !dense.isEmpty()) throw new IllegalStateException("Species change requires a single authored colony");
+        Session current = active;
+        var entity = requireColony(current, p);
+        if (current.cells.keySet().stream().anyMatch(pos -> !POS.equals(pos) && !FLOWER.equals(pos)))
+            throw new IllegalStateException("Species change requires a single authored colony");
         Species species = id.equals("invalid") ? Species.INVALID : selectedSpecies(id);
-        var level = p.serverLevel();
-        var entity = level.getBlockEntity(POS);
+        var level = current.level;
         if (entity instanceof BeeNestBlockEntity nest) {
             nest.setSpecies(species);
-            state = species == Species.INVALID ? "empty-nest" : "occupied-nest";
+            current.state = species == Species.INVALID ? "empty-nest" : "occupied-nest";
         } else if (entity instanceof ApiaryBlockEntity apiary) {
             apiary.getBeeItems().setStackInSlot(0, species == Species.INVALID ? net.minecraft.world.item.ItemStack.EMPTY
                     : species.toStack(ItemsRegistration.QUEEN.get()));
-            state = species == Species.INVALID ? "inactive-apiary" : "active-apiary";
+            current.state = species == Species.INVALID ? "inactive-apiary" : "active-apiary";
             // Native notifications handle condition invalidation; do not force activity, climate or genes.
         } else throw new IllegalStateException("Authored native colony absent");
-        requestedSpecies = id;
+        current.requestedSpecies = id;
         entity.setChanged();
         level.sendBlockUpdated(POS, level.getBlockState(POS), level.getBlockState(POS), 3);
         if (level.getBlockEntity(POS) != entity) throw new IllegalStateException("Species change replaced native block entity");
@@ -92,23 +182,34 @@ public final class ColonyWorldProbe {
         return result;
     }
     public static Map<String, Object> dense(ServerPlayer p) {
-        if (!"occupied-nest".equals(state) || !dense.isEmpty()) throw new IllegalStateException("dense native workload needs one fresh occupied nest");
-        var level = p.serverLevel();
-        var species = SpeciesRegistration.getFromResourceLocation(new ResourceLocation("complicated_bees:forest"));
+        Session current = active;
+        requireColony(current, p);
+        if (!"occupied-nest".equals(current.state) || current.cells.size() != 1)
+            throw new IllegalStateException("dense native workload needs one fresh occupied nest");
+        var level = current.level;
+        var species = selectedSpecies("complicated_bees:forest");
+        var footprint = new ArrayList<BlockPos>();
         for (int dx = -7; dx <= 7; dx++) for (int dz = -7; dz <= 7; dz++) for (int dy = 0; dy < 3; dy++) {
             var pos = POS.offset(dx, dy, dz);
             if (pos.equals(POS)) continue;
-            if (!level.getBlockState(pos).isAir()) throw new IllegalStateException("dense native colony workload would replace foreign blocks");
-            level.setBlock(pos, BlocksRegistration.BEE_NEST.get().defaultBlockState(), 3);
-            ((BeeNestBlockEntity) level.getBlockEntity(pos)).setSpecies(species);
-            level.sendBlockUpdated(pos, level.getBlockState(pos), level.getBlockState(pos), 3);
-            dense.add(pos.immutable());
+            requireAir(level, pos);
+            footprint.add(pos);
         }
-        p.teleportTo(level, POS.getX() + .5, 316, POS.getZ() + 20.5, 180, 5);
-        return Map.of("native_occupied_nests", dense.size() + 1, "origin", "675 real native colony block entities; more than production scan limit512", "scan_limit", 512);
+        try {
+            for (var pos : footprint) {
+                ((BeeNestBlockEntity) place(current, pos, BlocksRegistration.BEE_NEST.get().defaultBlockState())).setSpecies(species);
+                level.sendBlockUpdated(pos, level.getBlockState(pos), level.getBlockState(pos), 3);
+            }
+            p.teleportTo(level, POS.getX() + .5, 316, POS.getZ() + 20.5, 180, 5);
+        } catch (RuntimeException failure) {
+            throw remove(current, footprint.stream().filter(current.cells::containsKey).toList(), failure);
+        }
+        return Map.of("native_occupied_nests", current.cells.size(), "origin", "675 real native colony block entities; more than production scan limit512", "scan_limit", 512);
     }
     public static Map<String, Object> observe(ServerPlayer p) {
-        var entity = p.serverLevel().getBlockEntity(POS);
+        Session current = active;
+        var entity = requireColony(current, p);
+        String state = current.state, requestedSpecies = current.requestedSpecies;
         boolean occupied;
         if (entity instanceof BeeNestBlockEntity nest) occupied = nest.getSpecies() != Species.INVALID;
         else if (entity instanceof ApiaryBlockEntity apiary) {

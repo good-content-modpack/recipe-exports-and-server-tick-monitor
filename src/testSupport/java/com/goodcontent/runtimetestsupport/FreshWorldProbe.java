@@ -1,8 +1,12 @@
 package com.goodcontent.runtimetestsupport;
 
+import com.goodcontent.runtimetestsupport.fixture.OnboardingWindow;
+import com.goodcontent.scoutyourspawn.client.ClassSelectionState;
 import com.goodcontent.scoutyourspawn.client.ClientOnboardingActions;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.Difficulty;
 import net.minecraft.world.level.GameRules;
@@ -13,6 +17,7 @@ import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -28,30 +33,47 @@ public final class FreshWorldProbe {
     private static final String NAME = System.getProperty("bc.pack_test.fresh.name", "");
     private static final String RUN = System.getProperty("bc.pack_test.diagnostics.run_id", "");
     private static final String NONCE = System.getProperty("bc.pack_test.fresh.nonce", "");
-    private static boolean created, submitted, complete, exited;
+    private static boolean created, complete, exited, disconnected;
     private static long started;
-    private static int firstTick = -1;
-    private static volatile int lastTick;
-    private static volatile boolean serverLive;
+    private static ClientPacketListener initialConnection;
+    private record Submission(MinecraftServer server, ClientPacketListener connection, Path root, UUID player) {}
+    private record Proof(Submission submission, OnboardingWindow.Span span) {}
+    private static volatile Submission submitted;
+    private static volatile Proof proof;
+    private static final OnboardingWindow WINDOW = new OnboardingWindow();
 
     @SubscribeEvent
     public static void serverTick(TickEvent.ServerTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || NAME.isEmpty() || serverLive) return;
-        var server = net.minecraftforge.server.ServerLifecycleHooks.getCurrentServer();
-        if (server == null || server.isDedicatedServer()) return;
-        Path root = Path.of(System.getProperty("bc.pack_test.fresh.root")).toAbsolutePath().normalize();
-        if (!server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().equals(root)) return;
-        var player = server.getPlayerList().getPlayer(UUID.fromString(System.getProperty("bc.pack_test.fresh.uuid")));
-        if (player == null || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL) return;
-        int tick = server.getTickCount();
-        if (firstTick < 0) firstTick = tick;
-        if (tick - firstTick < 40) return;
-        lastTick = tick;
-        serverLive = true;
-        LogManager.getLogger("FreshWorldProbe").info("BC_FRESH_SERVER_LIVE run={} nonce={} root={} uuid={} first_tick={} last_tick={}",
-            RUN, NONCE, root, player.getUUID(), firstTick, lastTick);
+        if (event.phase != TickEvent.Phase.END || NAME.isEmpty()) return;
+        var action = submitted;
+        var server = event.getServer();
+        if (action == null || server != action.server() || server.isDedicatedServer()
+                || !server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().equals(action.root())) {
+            WINDOW.clear(); proof = null;
+            return;
+        }
+        var player = server.getPlayerList().getPlayer(action.player());
+        boolean eligible = player != null && player.isAlive() && player.connection != null && player.connection.connection.isConnected()
+                && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
+        var span = WINDOW.observe(action, player, server.getTickCount(), eligible);
+        var previous = proof;
+        proof = span == null ? null : new Proof(action, span);
+        if (span != null && (previous == null || previous.submission() != action)) {
+            LogManager.getLogger("FreshWorldProbe").info("BC_FRESH_SERVER_LIVE run={} nonce={} root={} uuid={} first_tick={} last_tick={}",
+                RUN, NONCE, action.root(), action.player(), span.first(), span.last());
+        }
     }
     private FreshWorldProbe() {}
+
+    @SubscribeEvent
+    public static void logout(ClientPlayerNetworkEvent.LoggingOut event) {
+        if (initialConnection == null || event.getConnection() != initialConnection.getConnection()) return;
+        submitted = null;
+        proof = null;
+        complete = false;
+        disconnected = true;
+        initialConnection = null;
+    }
 
     @SubscribeEvent
     public static void tick(TickEvent.ClientTickEvent event) throws Exception {
@@ -71,8 +93,10 @@ public final class FreshWorldProbe {
             if (!binding.matchesExit(Files.readString(request)))
                 throw new IllegalStateException("fresh native exit request does not match its bound world");
             var server = client.getSingleplayerServer();
-            if (server == null || client.level == null ||
-                    !server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().equals(root))
+            var action = submitted;
+            if (server == null || client.level == null || action == null || server != action.server()
+                    || client.getConnection() != action.connection()
+                    || !server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().equals(root))
                 throw new IllegalStateException("fresh native exit world identity changed");
             exited = true;
             client.level.disconnect();
@@ -102,27 +126,41 @@ public final class FreshWorldProbe {
         if (System.nanoTime() - started > 900_000_000_000L)
             throw new IllegalStateException("fresh native world startup exceeded 15 minutes");
         var server = client.getSingleplayerServer();
-        if (server == null || client.level == null || client.player == null) return;
+        var connection = client.getConnection();
+        if (server == null || client.level == null || client.player == null || client.gameMode == null
+                || connection == null || !connection.getConnection().isConnected()) return;
         if (!server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize().equals(root))
             throw new IllegalStateException("fresh native world loaded a different save");
+        if (disconnected) throw new IllegalStateException("fresh native onboarding cannot resume after logout");
+        if (!client.player.getUUID().equals(binding.playerId()))
+            throw new IllegalStateException("fresh native onboarding player differs from the bound profile");
+        if (initialConnection == null) initialConnection = connection;
+        if (initialConnection != connection) throw new IllegalStateException("fresh native onboarding connection changed");
         Path state = root.resolve("data/lineage/initial-spawn-v1.tsv");
         // Observation only: the production path, not a fixture marker, must resolve this.
         if (!Files.isRegularFile(state) || !Files.readString(state).trim().equals("resolved")) return;
-        if (!submitted) {
-            if (!client.level.hasChunk(client.player.chunkPosition().x, client.player.chunkPosition().z)) return;
+        var action = submitted;
+        if (action == null) {
+            if (!client.level.hasChunk(client.player.chunkPosition().x, client.player.chunkPosition().z)
+                    || !ClassSelectionState.INSTANCE.getActiveInCurrentWorld() || !ClassSelectionState.INSTANCE.getSelectionRequired()
+                    || !client.player.isSpectator() || client.gameMode.getPlayerMode() != GameType.SPECTATOR) return;
             if (!ClientOnboardingActions.INSTANCE.submitSpawnOnly(client))
                 throw new IllegalStateException("normal native onboarding submission failed");
-            submitted = true;
+            submitted = new Submission(server, connection, root, binding.playerId());
             LogManager.getLogger("FreshWorldProbe").info("BC_FRESH_ONBOARDING run={} nonce={} player={} uuid={}",
                 RUN, NONCE, client.player.getGameProfile().getName(), client.player.getUUID());
+            return;
         }
-        if (client.player.isSpectator() || client.player.isCreative() || client.gameMode == null
-                || client.gameMode.getPlayerMode() != GameType.SURVIVAL
+        if (action.server() != server || action.connection() != connection)
+            throw new IllegalStateException("fresh native onboarding server or connection changed after submission");
+        if (client.player.isSpectator() || client.player.isCreative() || client.gameMode.getPlayerMode() != GameType.SURVIVAL
+                || ClassSelectionState.INSTANCE.getSelectionRequired()
                 || !client.level.hasChunk(client.player.chunkPosition().x, client.player.chunkPosition().z)) return;
-        if (!serverLive || !client.player.getUUID().toString().equals(System.getProperty("bc.pack_test.fresh.uuid"))) return;
+        var verified = proof;
+        if (verified == null || verified.submission() != action) return;
         complete = true;
         LogManager.getLogger("FreshWorldProbe").info("BC_FRESH_READY run={} nonce={} root={} seed={} spawn_state=resolved mode=survival first_tick={} last_tick={} dimension={} chunk_x={} chunk_z={}",
-            RUN, NONCE, root, server.overworld().getSeed(), firstTick, lastTick, client.level.dimension().location(),
+            RUN, NONCE, root, server.overworld().getSeed(), verified.span().first(), verified.span().last(), client.level.dimension().location(),
             client.player.chunkPosition().x, client.player.chunkPosition().z);
     }
 }

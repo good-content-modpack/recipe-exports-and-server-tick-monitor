@@ -1,6 +1,7 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
 import com.goodcontent.betterburiedencounters.blockentity.SealedMonsterBlockEntity;
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.goodcontent.tillableregolith.compat.RegolithFarmlandDefinitions;
 import com.goodcontent.dtmalum.BlightLocusPolicy;
 import com.goodcontent.smolderingblocks.RemnantMemory;
@@ -28,6 +29,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.FireBlock;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
@@ -193,12 +195,15 @@ public final class WorldHooksInteractionWorldProbe {
         if (action.equals("world-hooks-start")) {
             check(session == null, "world-hooks session cannot replay in same JVM");
             session = new Session(player, input, binding);
-            if (!registered) { MinecraftForge.EVENT_BUS.register(Events.class); registered = true; }
+            var edits = new CellEdits(session.level);
             try {
-                if(session.family("tnt-buried")) { preparePad(session.level, BLAST, 7); preparePad(session.level, WITHDRAWN, 1); }
-                if(session.family("regolith")) preparePad(session.level, TILL, 2);
-                if(session.family("fire")) preparePad(session.level, FIRE, 10);
-            } catch (RuntimeException failure) { session.failure = failure.toString(); throw failure; }
+                if (!registered) { MinecraftForge.EVENT_BUS.register(Events.class); registered = true; }
+                List<BlockPos> support = new ArrayList<>();
+                if (session.family("tnt-buried")) { support.addAll(padSupport(session.level, BLAST, 7)); support.addAll(padSupport(session.level, WITHDRAWN, 1)); }
+                if (session.family("regolith")) support.addAll(padSupport(session.level, TILL, 2));
+                if (session.family("fire")) support.addAll(padSupport(session.level, FIRE, 10));
+                for (var pos : support) edits.write(pos, Blocks.GRASS_BLOCK.defaultBlockState());
+            } catch (RuntimeException failure) { terminalFailure(session, edits.rollback(failure)); }
             return observe();
         }
         Session s = session;
@@ -207,32 +212,34 @@ public final class WorldHooksInteractionWorldProbe {
         int sequence = integer(input, "sequence");
         check(sequence > s.sequence && ++s.actions <= 512, "world-hooks replay/action budget");
         s.sequence = sequence;
+        if (s.phase.equals("failed")) return observe(); // terminal, including retries and abort
         if (action.equals("world-hooks-abort")) {
             s.cancelTill = false; s.phase = "aborted"; unregister(); return observe();
         }
         check(s.phase.equals("active"), "world-hooks session closed");
-        check(s.failure.isEmpty(), s.failure);
-        budget(s);
-        switch (action) {
-            case "world-hooks-tnt-ignite" -> ignite(player, integer(input, "case"));
-            case "world-hooks-till" -> till(player);
-            case "world-hooks-fire" -> fire(player);
-            case "world-hooks-tree-features" -> { return treeFeatures(player); }
-            case "world-hooks-finish" -> {
-                if(s.family("tnt-buried")) {
-                    check(s.blasts.size() == 5 && s.nextCase == 5 && s.blast == null, "five native TNT cases incomplete");
-                    check(s.eoConfig.equals(eoConfiguration()),"effective EO configuration drift");
-                    if(Boolean.TRUE.equals(s.eoConfig.get("deferred_required")))
-                        check(s.blasts.stream().anyMatch(row -> Boolean.TRUE.equals(row.get("deferred_boundary_exercised"))),"active deferred composition was not exercised");
+        try {
+            budget(s);
+            switch (action) {
+                case "world-hooks-tnt-ignite" -> ignite(player, integer(input, "case"));
+                case "world-hooks-till" -> till(player);
+                case "world-hooks-fire" -> fire(player);
+                case "world-hooks-tree-features" -> { return treeFeatures(player); }
+                case "world-hooks-finish" -> {
+                    if(s.family("tnt-buried")) {
+                        check(s.blasts.size() == 5 && s.nextCase == 5 && s.blast == null, "five native TNT cases incomplete");
+                        check(s.eoConfig.equals(eoConfiguration()),"effective EO configuration drift");
+                        if(Boolean.TRUE.equals(s.eoConfig.get("deferred_required")))
+                            check(s.blasts.stream().anyMatch(row -> Boolean.TRUE.equals(row.get("deferred_boundary_exercised"))),"active deferred composition was not exercised");
+                    }
+                    if(s.family("regolith")) check(s.till.size() == RegolithFarmlandDefinitions.entries().size() * 2 * 5, "regolith action matrix incomplete");
+                    if(s.family("fire")) { check(s.firePrepared, "native wildfire fixture incomplete"); assertFire(); }
+                    s.phase = "complete_explicit_hooks_only"; unregister();
                 }
-                if(s.family("regolith")) check(s.till.size() == RegolithFarmlandDefinitions.entries().size() * 2 * 5, "regolith action matrix incomplete");
-                if(s.family("fire")) { check(s.firePrepared, "native wildfire fixture incomplete"); assertFire(); }
-                s.phase = "complete_explicit_hooks_only"; unregister();
+                case "world-hooks-observe" -> { }
+                default -> throw new IllegalStateException("invalid world-hooks phase action");
             }
-            case "world-hooks-observe" -> { }
-            default -> throw new IllegalStateException("invalid world-hooks phase action");
-        }
-        check(s.failure.isEmpty(), s.failure);
+            check(s.failure.isEmpty(), s.failure);
+        } catch (RuntimeException failure) { terminalFailure(s, failure); }
         return observe();
     }
 
@@ -240,11 +247,14 @@ public final class WorldHooksInteractionWorldProbe {
         Session s = session;
         check(s.family("tnt-buried") && s.blast == null && index == s.nextCase && index >= 0 && index < 5, "TNT case family/order/in-flight mismatch");
         check(s.eoConfig.equals(eoConfiguration()),"effective EO configuration drift before native producer");
+        check(clearNearSealedSite(s.level), "near sealed position or its drops were not cleared before ignition");
         // Every case starts with identical authored geometry. No entity budget/history/claim mutation.
         for (int x = -4; x <= 4; x++) for (int z = -4; z <= 4; z++) {
             s.level.setBlockAndUpdate(BLAST.offset(x, -1, z), Blocks.STONE.defaultBlockState());
         }
         BlockPos sealedPos = index == 4 ? WITHDRAWN : BLAST.east(2);
+        check(s.level.hasChunkAt(sealedPos) && s.level.getBlockState(sealedPos).isAir()
+                && s.level.getBlockEntity(sealedPos) == null, "unexpected block at sealed position");
         s.level.setBlockAndUpdate(sealedPos, block("better_buried_encounters:sealed_monster").defaultBlockState());
         check(s.level.getBlockEntity(sealedPos) instanceof SealedMonsterBlockEntity, "native sealed block entity absent");
         ((SealedMonsterBlockEntity) s.level.getBlockEntity(sealedPos)).setEntityId(new ResourceLocation("minecraft", "silverfish"));
@@ -310,9 +320,22 @@ public final class WorldHooksInteractionWorldProbe {
         }
         Map<String, Object> row = blastRow(b); row.put("settled_ticks", now - b.eventTick);
         row.put("sealed_removed", removed); row.put("state", "ASSERTED_NATIVE_CASE");
+        if (b.index == 3) {
+            check(s.level.getBlockEntity(b.sealedPos) == b.sealedEntity
+                    && b.sealedBefore.equals(b.sealedEntity.saveWithFullMetadata()), "refusing to remove replaced or changed canceled fixture");
+            check(s.level.setBlockAndUpdate(b.sealedPos, Blocks.AIR.defaultBlockState())
+                    && clearNearSealedSite(s.level), "canceled fixture cleanup left an occupied near site or drops");
+            row.put("canceled_authored_fixture_cleared_after_assertion", true);
+        }
         s.blasts.add(Map.copyOf(row)); s.nextCase++; s.blast = null;
         // Own recorded fixture mobs only; never clear unrelated entities.
         for (UUID id : b.released) { Entity e = s.level.getEntity(id); if (e != null) e.discard(); }
+    }
+
+    private static boolean clearNearSealedSite(ServerLevel level) {
+        BlockPos at = BLAST.east(2);
+        return level.hasChunkAt(at) && level.getBlockState(at).isAir() && level.getBlockEntity(at) == null
+                && level.getEntitiesOfClass(ItemEntity.class, new AABB(at).inflate(0.5)).isEmpty();
     }
 
     private static void till(ServerPlayer p) {
@@ -357,48 +380,71 @@ public final class WorldHooksInteractionWorldProbe {
         BlockState[] sources = {Blocks.OAK_LOG.defaultBlockState().setValue(BlockStateProperties.AXIS, Direction.Axis.X),
                 Blocks.OAK_STAIRS.defaultBlockState().setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.EAST),
                 Blocks.OAK_TRAPDOOR.defaultBlockState().setValue(BlockStateProperties.OPEN, true)};
-        for (int i = 0; i < sources.length; i++) {
-            BlockPos target = FIRE.offset(i * 6 - 6, 0, 0);
-            s.level.setBlockAndUpdate(target, sources[i]);
-            int drops = s.level.getEntitiesOfClass(ItemEntity.class, new AABB(target).inflate(2)).size();
-            nativeFire(s.level, target);
-            check(s.level.getBlockEntity(target) instanceof RemnantMemory, "native FireBlock consumption did not create remnant " + target);
-            RemnantMemory memory = (RemnantMemory) s.level.getBlockEntity(target);
-            check(memory.source().equals(sources[i]), "native fire lost source state");
-            check(s.level.getEntitiesOfClass(ItemEntity.class, new AABB(target).inflate(2)).size() == drops, "native char conversion emitted original destruction loot");
-            CompoundTag disk = memory.saveWithFullMetadata();
-            s.fire.add(Map.of("position", xyz(target), "source", sources[i].toString(), "remnant", s.level.getBlockState(target).toString(),
-                    "native_disk_nbt", disk.toString(), "update_tag", memory.getUpdateTag().toString(), "server_tick", s.server.getTickCount()));
+        BlockPos container = FIRE.south(6), nestPos = FIRE.offset(6, 0, 6);
+        var targets = List.of(FIRE.west(6), FIRE, FIRE.east(6), container, nestPos);
+        var edits = new CellEdits(s.level);
+        for (var target : targets) {
+            for (var pos : List.of(target, target.west())) {
+                check(s.level.hasChunkAt(pos) && s.level.getBlockState(pos).isAir() && s.level.getBlockEntity(pos) == null,
+                        "foreign wildfire fixture footprint at " + pos);
+                edits.expect(pos);
+            }
+            BlockPos support = target.west().below();
+            check(s.level.getBlockState(support).is(Blocks.GRASS_BLOCK) && s.level.getBlockEntity(support) == null,
+                    "wildfire fixture support changed at " + support);
+            edits.expect(support);
         }
-        BlockPos container = FIRE.south(6);
-        s.level.setBlockAndUpdate(container, Blocks.CHEST.defaultBlockState());
-        check(s.level.getBlockEntity(container) instanceof ChestBlockEntity, "authored native chest absent");
-        ChestBlockEntity chest = (ChestBlockEntity) s.level.getBlockEntity(container);
-        chest.setItem(0, new ItemStack(Items.DIAMOND, 7));
-        nativeFire(s.level, container);
-        check(s.level.getBlockEntity(container) == chest && chest.getItem(0).is(Items.DIAMOND) && chest.getItem(0).getCount() == 7, "wildfire consumed native container contents");
-        s.protectedChest = chest;
-        // A chest is ordinarily nonflammable. Include a genuinely flammable block-entity source
-        // so the protection assertion would fail if the native consumption hook disappeared.
-        BlockPos nestPos = FIRE.offset(6, 0, 6);
-        s.level.setBlockAndUpdate(nestPos, Blocks.BEE_NEST.defaultBlockState());
-        s.protectedNest = s.level.getBlockEntity(nestPos);
-        check(s.protectedNest != null && s.level.getBlockState(nestPos).getFlammability(s.level, nestPos, Direction.WEST) > 0,
-                "flammable native block-entity positive control invalid");
-        s.protectedNest.getPersistentData().putString("bc_world_hooks_fixture", s.binding.get("run") + ":" + s.owner);
-        nativeFire(s.level, nestPos);
-        check(s.level.getBlockEntity(nestPos) == s.protectedNest && s.level.getBlockState(nestPos).is(Blocks.BEE_NEST)
-                && s.protectedNest.getPersistentData().getString("bc_world_hooks_fixture").equals(s.binding.get("run") + ":" + s.owner),
-                "native fire consumed genuinely flammable block entity");
-        s.firePrepared = true;
-        p.teleportTo(s.level, FIRE.getX() + .5, 318, FIRE.getZ() - 8.5, 0, 18);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try {
+            for (int i = 0; i < sources.length; i++) {
+                BlockPos target = targets.get(i);
+                BlockState source = sources[i];
+                edits.write(target, source);
+                int drops = s.level.getEntitiesOfClass(ItemEntity.class, new AABB(target).inflate(2)).size();
+                try { nativeFire(edits, target); }
+                finally {
+                    if (s.level.getBlockEntity(target) instanceof RemnantMemory transformed && transformed.source().equals(source))
+                        edits.adopt(target, transformed);
+                }
+                check(s.level.getBlockEntity(target) instanceof RemnantMemory, "native FireBlock consumption did not create remnant " + target);
+                RemnantMemory memory = (RemnantMemory) s.level.getBlockEntity(target);
+                check(memory.source().equals(source), "native fire lost source state");
+                check(s.level.getEntitiesOfClass(ItemEntity.class, new AABB(target).inflate(2)).size() == drops, "native char conversion emitted original destruction loot");
+                CompoundTag disk = memory.saveWithFullMetadata();
+                rows.add(Map.of("position", xyz(target), "source", source.toString(), "remnant", s.level.getBlockState(target).toString(),
+                        "native_disk_nbt", disk.toString(), "update_tag", memory.getUpdateTag().toString(), "server_tick", s.server.getTickCount()));
+            }
+            edits.write(container, Blocks.CHEST.defaultBlockState());
+            check(s.level.getBlockEntity(container) instanceof ChestBlockEntity, "authored native chest absent");
+            ChestBlockEntity chest = (ChestBlockEntity) s.level.getBlockEntity(container);
+            chest.setItem(0, new ItemStack(Items.DIAMOND, 7));
+            nativeFire(edits, container);
+            check(s.level.getBlockEntity(container) == chest && chest.getItem(0).is(Items.DIAMOND) && chest.getItem(0).getCount() == 7, "wildfire consumed native container contents");
+            // Include a genuinely flammable block-entity source next to the ordinary chest.
+            edits.write(nestPos, Blocks.BEE_NEST.defaultBlockState());
+            var nest = s.level.getBlockEntity(nestPos);
+            check(nest != null && s.level.getBlockState(nestPos).getFlammability(s.level, nestPos, Direction.WEST) > 0,
+                    "flammable native block-entity positive control invalid");
+            nest.getPersistentData().putString("bc_world_hooks_fixture", s.binding.get("run") + ":" + s.owner);
+            nativeFire(edits, nestPos);
+            check(s.level.getBlockEntity(nestPos) == nest && s.level.getBlockState(nestPos).is(Blocks.BEE_NEST)
+                    && nest.getPersistentData().getString("bc_world_hooks_fixture").equals(s.binding.get("run") + ":" + s.owner),
+                    "native fire consumed genuinely flammable block entity");
+            p.teleportTo(s.level, FIRE.getX() + .5, 318, FIRE.getZ() - 8.5, 0, 18);
+            s.protectedChest = chest;
+            s.protectedNest = nest;
+            s.fire.addAll(rows);
+            s.firePrepared = true;
+        } catch (RuntimeException failure) {
+            throw edits.rollback(failure);
+        }
     }
-    private static void nativeFire(ServerLevel level, BlockPos target) {
+    private static void nativeFire(CellEdits edits, BlockPos target) {
         BlockPos fire = target.west();
-        level.setBlockAndUpdate(fire.below(), Blocks.NETHERRACK.defaultBlockState());
-        level.setBlockAndUpdate(fire, Blocks.FIRE.defaultBlockState());
+        edits.write(fire.below(), Blocks.NETHERRACK.defaultBlockState());
+        edits.write(fire, Blocks.FIRE.defaultBlockState());
         // Deliberately authored deterministic native tick RNG, NOT naturally observed spread/rate.
-        ((FireBlock) Blocks.FIRE).tick(Blocks.FIRE.defaultBlockState(), level, fire,
+        ((FireBlock) Blocks.FIRE).tick(Blocks.FIRE.defaultBlockState(), edits.level, fire,
                 new net.minecraft.world.level.levelgen.LegacyRandomSource(0) { @Override public int nextInt(int bound) { return 0; } });
     }
     private static void assertFire() {
@@ -529,7 +575,7 @@ public final class WorldHooksInteractionWorldProbe {
         public static void tick(TickEvent.ServerTickEvent event) {
             Session s = session; if (s == null || event.phase != TickEvent.Phase.END || event.getServer() != s.server || !s.phase.equals("active")) return;
             try { budget(s); if (s.failure.isEmpty()) tickBlast(); }
-            catch (RuntimeException failure) { fail(failure); s.cancelTill = false; unregister(); }
+            catch (RuntimeException failure) { terminalFailure(s, failure); }
         }
     }
     private static Blast matching(Level level, Explosion explosion) {
@@ -550,6 +596,13 @@ public final class WorldHooksInteractionWorldProbe {
     }
     private static void budget(Session s) { check(controlsActive(), "world-hooks finite session budget/failure"); }
     private static void fail(RuntimeException failure) { if (session != null && session.failure.isEmpty()) session.failure = failure.toString(); }
+    private static void terminalFailure(Session s, RuntimeException failure) {
+        fail(failure);
+        if (failure.getSuppressed().length > 0) s.failure += "; cleanup: " + java.util.Arrays.toString(failure.getSuppressed());
+        s.phase = "failed";
+        s.cancelTill = false;
+        unregister();
+    }
     private static void unregister() { if (registered) { MinecraftForge.EVENT_BUS.unregister(Events.class); registered = false; } }
     private static Map<String, Object> blastRow(Blast b) {
         Map<String, Object> row = new LinkedHashMap<>();
@@ -606,16 +659,67 @@ public final class WorldHooksInteractionWorldProbe {
                 "trees/Malum automatic generation/bootstrap remain explicitly uncovered"));
         return row;
     }
-    private static void preparePad(ServerLevel level, BlockPos center, int radius) {
+    private static List<BlockPos> padSupport(ServerLevel level, BlockPos center, int radius) {
+        List<BlockPos> support = new ArrayList<>();
         for (int x = -radius; x <= radius; x++) for (int z = -radius; z <= radius; z++) {
             BlockPos at = center.offset(x, 0, z);
             check(level.getChunkSource().getChunkNow(at.getX() >> 4, at.getZ() >> 4) != null, "world-hooks pad requires already-loaded chunk; parent must prepare core view");
             check(level.getBlockState(at).isAir() && level.getBlockState(at.above()).isAir(), "world-hooks refuses foreign fixture headroom " + at);
             BlockState below = level.getBlockState(at.below());
-            check(below.isAir() || below.is(Blocks.GRASS_BLOCK) || below.is(Blocks.STONE), "world-hooks refuses foreign fixture support " + at);
+            check((below.isAir() || below.is(Blocks.GRASS_BLOCK) || below.is(Blocks.STONE))
+                    && level.getBlockEntity(at.below()) == null, "world-hooks refuses foreign fixture support " + at);
+            support.add(at.below());
         }
-        for (int x = -radius; x <= radius; x++) for (int z = -radius; z <= radius; z++)
-            level.setBlockAndUpdate(center.offset(x, -1, z), Blocks.GRASS_BLOCK.defaultBlockState());
+        return support;
+    }
+    private static void preparePad(ServerLevel level, BlockPos center, int radius) {
+        var edits = new CellEdits(level);
+        try {
+            for (var pos : padSupport(level, center, radius)) edits.write(pos, Blocks.GRASS_BLOCK.defaultBlockState());
+        } catch (RuntimeException failure) { throw edits.rollback(failure); }
+    }
+
+    private record Cell(BlockPos pos, BlockState original, BlockState written, BlockEntity entity) {}
+    private static final class CellEdits {
+        final ServerLevel level;
+        final Map<BlockPos, Cell> edits = new LinkedHashMap<>();
+        final Map<BlockPos, BlockState> expected = new LinkedHashMap<>();
+        CellEdits(ServerLevel level) { this.level = level; }
+        void expect(BlockPos pos) { expected.put(pos, level.getBlockState(pos)); }
+        void write(BlockPos pos, BlockState state) {
+            check(level.hasChunkAt(pos), "fixture chunk unloaded at " + pos);
+            var original = level.getBlockState(pos);
+            check(expected.getOrDefault(pos, original) == original, "fixture cell drifted after preflight at " + pos);
+            if (original == state) return;
+            check(level.getBlockEntity(pos) == null && !edits.containsKey(pos), "refusing unowned write " + pos);
+            try {
+                check(level.setBlockAndUpdate(pos, state), "world-hooks fixture write failed at " + pos);
+            } finally {
+                if (level.getBlockState(pos) == state) edits.put(pos, new Cell(pos, original, state, level.getBlockEntity(pos)));
+            }
+            check(edits.containsKey(pos), "world-hooks fixture state drifted at " + pos);
+        }
+        void adopt(BlockPos pos, BlockEntity nativeResult) {
+            var before = edits.get(pos);
+            if (before != null && level.getBlockEntity(pos) == nativeResult)
+                edits.put(pos, new Cell(pos, before.original(), level.getBlockState(pos), nativeResult));
+        }
+        RuntimeException rollback(RuntimeException failure) {
+            return FixtureCleanup.restoreReverse(failure, edits.values(), cell -> {
+                var pos = cell.pos();
+                check(level.hasChunkAt(pos), "fixture cleanup chunk unloaded at " + pos);
+                if (level.getBlockState(pos) == cell.original() && level.getBlockEntity(pos) == null) return;
+                check(level.getBlockState(pos) == cell.written()
+                        && level.getBlockEntity(pos) == cell.entity(), "refusing to erase replaced fixture block " + pos);
+                if (cell.entity() instanceof ChestBlockEntity chest) {
+                    ItemStack item = chest.getItem(0);
+                    check(item.isEmpty() || (item.is(Items.DIAMOND) && item.getCount() == 7 && !item.hasTag()), "foreign stack in fixture chest");
+                    for (int i = 1; i < chest.getContainerSize(); i++) check(chest.getItem(i).isEmpty(), "foreign stack in fixture chest");
+                    chest.setItem(0, ItemStack.EMPTY);
+                }
+                check(level.setBlockAndUpdate(pos, cell.original()), "world-hooks fixture restoration failed at " + pos);
+            });
+        }
     }
     static Map<String, String> binding(JsonObject input, String side) {
         check("debug".equals(System.getProperty("bc.pack_test.diagnostics.mode")), "world-hooks requires Debug");

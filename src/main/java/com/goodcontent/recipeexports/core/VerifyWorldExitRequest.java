@@ -117,6 +117,12 @@ public final class VerifyWorldExitRequest {
             return current != null && server == current.server && level == current.level && player == current.player
                 && worldRoot.equals(current.worldRoot) && playerId.equals(current.playerId) && playerName.equals(current.playerName);
         }
+        /** Call on the client thread, immediately before applying a deferred client operation. */
+        public boolean runIfCurrent(LoadedIdentity current, Runnable operation) {
+            if (!same(current)) return false;
+            operation.run();
+            return true;
+        }
     }
 
     public static final class Gate {

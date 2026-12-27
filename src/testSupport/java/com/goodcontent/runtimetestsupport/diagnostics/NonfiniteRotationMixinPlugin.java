@@ -59,6 +59,10 @@ public final class NonfiniteRotationMixinPlugin implements IMixinConfigPlugin {
         if (!requested || !"debug".equals(mode)) return false;
         if ("net.minecraft.client.particle.ParticleEngine".equals(target))
             return "com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayParticleMixin".equals(mixin);
+        if ("net.minecraft.client.Minecraft".equals(target))
+            return "com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayCutIdleReleaseMixin".equals(mixin);
+        if ("net.minecraft.client.multiplayer.ClientPacketListener".equals(target))
+            return "com.goodcontent.runtimetestsupport.mixin.diagnostics.LifecycleClientPositionMixin".equals(mixin);
         return "net.minecraft.client.multiplayer.MultiPlayerGameMode".equals(target)
             && Set.of("com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayCutMixin",
                 "com.goodcontent.runtimetestsupport.mixin.diagnostics.GameplayCutDriverMixin").contains(mixin);

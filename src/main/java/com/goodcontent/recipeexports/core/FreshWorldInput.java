@@ -1,6 +1,7 @@
 package com.goodcontent.recipeexports.core;
 
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.UUID;
 
@@ -19,7 +20,8 @@ public record FreshWorldInput(String runId, UUID nonce, String name, UUID player
         for (Path parent = root; parent != null; parent = parent.getParent()) {
             if (Files.isSymbolicLink(parent)) throw new IllegalStateException("fresh-world input has a symlink ancestor");
         }
-        if (Files.exists(root)) throw new IllegalStateException("fresh native creation received a preexisting world");
+        if (!Files.notExists(root, LinkOption.NOFOLLOW_LINKS))
+            throw new IllegalStateException("fresh native creation requires proven absence of the world: " + root);
     }
     public boolean matchesExit(String request) {
         return (runId + "\n" + nonce + "\n" + root + "\n").equals(request);
