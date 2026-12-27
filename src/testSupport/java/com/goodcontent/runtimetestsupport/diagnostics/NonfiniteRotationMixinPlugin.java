@@ -72,8 +72,8 @@ public final class NonfiniteRotationMixinPlugin implements IMixinConfigPlugin {
         String owner="com.goodcontent.runtimetestsupport.mixin.gameplay.";
         return switch (target) {
             case "net.minecraft.world.level.Explosion" -> (owner+"ExplosionRadiusAccess").equals(mixin);
-            case "com.goodcontent.betterburiedencounters.worldgen.ExplosionRemovalTracker" -> (owner+"BuriedTrackerObservationMixin").equals(mixin);
-            case "com.goodcontent.betterburiedencounters.worldgen.MonsterSpawner" -> (owner+"BuriedSpawnerObservationMixin").equals(mixin);
+            case "com.bettercontent.betterburiedencounters.worldgen.ExplosionRemovalTracker" -> (owner+"BuriedTrackerObservationMixin").equals(mixin);
+            case "com.bettercontent.betterburiedencounters.worldgen.MonsterSpawner" -> (owner+"BuriedSpawnerObservationMixin").equals(mixin);
             case "com.vinlanx.explosionoverhaul.ServerExplosionHandler" -> (owner+"NativeEngineObservationMixin").equals(mixin);
             case "com.vinlanx.explosionoverhaul.CraterDeformer" -> (owner+"NativeCraterObservationMixin").equals(mixin);
             default -> false;

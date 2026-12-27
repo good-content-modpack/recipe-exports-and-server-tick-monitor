@@ -1,6 +1,6 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
-import com.goodcontent.betterburiedencounters.blockentity.SealedMonsterBlockEntity;
+import com.bettercontent.betterburiedencounters.blockentity.SealedMonsterBlockEntity;
 import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.goodcontent.tillableregolith.compat.RegolithFarmlandDefinitions;
 import com.goodcontent.dtmalum.BlightLocusPolicy;

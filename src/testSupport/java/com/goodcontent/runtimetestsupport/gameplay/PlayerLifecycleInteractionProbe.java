@@ -1,8 +1,8 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
-import com.goodcontent.betterarenatrials.block.ArenaTotemBlockEntity;
-import com.goodcontent.betterarenatrials.registry.ArenaBlocks;
-import com.goodcontent.betterarenatrials.server.ArenaMatchService;
+import com.bettercontent.betterarenatrials.block.ArenaTotemBlockEntity;
+import com.bettercontent.betterarenatrials.registry.ArenaBlocks;
+import com.bettercontent.betterarenatrials.server.ArenaMatchService;
 import com.goodcontent.deathsdoor.RevivalManager;
 import com.goodcontent.deathsdoor.api.event.InjuryEvent;
 import com.goodcontent.deathsdoor.records.LifeMetric;

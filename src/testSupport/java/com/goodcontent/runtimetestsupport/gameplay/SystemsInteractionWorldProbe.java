@@ -1,6 +1,6 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
-import com.goodcontent.betterairtightmachines.chemistry.AirtightUpgradeHolder;
+import com.bettercontent.betterairtightmachines.chemistry.AirtightUpgradeHolder;
 import com.bettercontent.betterchemlibhazards.api.event.ChemicalOutcomeEvent;
 import com.goodcontent.transmissionlosses.config.TransmissionLossConfig;
 import com.goodcontent.oc2rmachinecontrols.api.events.MachineOperationEvent;

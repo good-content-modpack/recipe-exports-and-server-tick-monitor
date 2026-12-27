@@ -197,19 +197,23 @@ val verifyTestSupportIsolation by tasks.registering {
             require(config.get("package").asString == "com.goodcontent.runtimetestsupport.mixin") { "Unexpected observer package" }
             require(config.getAsJsonArray("mixins").map { it.asString } == listOf("diagnostics.NonfiniteRotationMixin","diagnostics.UntamedSpeciesObservationMixin") + worldObservers.map { "gameplay.$it" }) { "Unexpected diagnostic observers" }
             val gameplayObservers = listOf("GameplayParticleMixin", "GameplayCutMixin")
-            require(config.getAsJsonArray("client").map { it.asString } == (gameplayObservers + "GameplayCutDriverMixin").map { "diagnostics.$it" }) { "Unexpected gameplay hooks" }
+            val clientHooks = gameplayObservers + listOf("GameplayCutDriverMixin", "GameplayCutIdleReleaseMixin", "LifecycleClientPositionMixin")
+            require(config.getAsJsonArray("client").map { it.asString } == clientHooks.map { "diagnostics.$it" }) { "Unexpected gameplay hooks" }
             val refmap=jar.getInputStream(requireNotNull(jar.getEntry("better_runtime_test_support.refmap.json"))).reader().use { com.google.gson.JsonParser.parseReader(it).asJsonObject }
             for(mapping in listOf(refmap.getAsJsonObject("mappings"),refmap.getAsJsonObject("data").getAsJsonObject("searge"))) {
                 val radius=mapping.getAsJsonObject("com/goodcontent/runtimetestsupport/mixin/gameplay/ExplosionRadiusAccess")
                 require(radius.get("radius").asString == "f_46017_:F") { "Native Explosion radius accessor is unmapped" }
                 val rotation=mapping.getAsJsonObject("com/goodcontent/runtimetestsupport/mixin/diagnostics/NonfiniteRotationMixin")
                 require(rotation.get("setYRot(F)V").asString == "Lnet/minecraft/world/entity/Entity;m_146922_(F)V" && rotation.get("setXRot(F)V").asString == "Lnet/minecraft/world/entity/Entity;m_146926_(F)V") { "Rotation observers are unmapped" }
-                for (name in gameplayObservers + "GameplayCutDriverMixin") {
+                val idle = mapping.getAsJsonObject("com/goodcontent/runtimetestsupport/mixin/diagnostics/GameplayCutIdleReleaseMixin")
+                require(idle.get("continueAttack(Z)V").asString == "Lnet/minecraft/client/Minecraft;m_91386_(Z)V" &&
+                    idle.get("Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;stopDestroyBlock()V").asString == "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;m_105276_()V") { "Idle release target drift" }
+                for (name in clientHooks) {
                     val hooks = mapping.getAsJsonObject("com/goodcontent/runtimetestsupport/mixin/diagnostics/$name")
                     require(hooks != null && hooks.entrySet().any { it.value.asString.contains(";m_") }) { "Gameplay hook $name has no mapped native method" }
                 }
             }
-            val observerClasses = (listOf("NonfiniteRotationMixin","UntamedSpeciesObservationMixin") + gameplayObservers).map { "diagnostics/$it" } + worldObservers.map { "gameplay/$it" }
+            val observerClasses = (listOf("NonfiniteRotationMixin","UntamedSpeciesObservationMixin", "LifecycleClientPositionMixin", "GameplayCutIdleReleaseMixin") + gameplayObservers).map { "diagnostics/$it" } + worldObservers.map { "gameplay/$it" }
             for(name in observerClasses) jar.getInputStream(requireNotNull(jar.getEntry("com/goodcontent/runtimetestsupport/mixin/$name.class"))).use { input ->
                 ClassReader(input).accept(object:ClassVisitor(Opcodes.ASM9){
                     override fun visitMethod(access:Int,method:String?,descriptor:String?,signature:String?,exceptions:Array<out String>?):MethodVisitor=object:MethodVisitor(Opcodes.ASM9){
@@ -277,14 +281,13 @@ val verifyTestSupportIsolation by tasks.registering {
                         }
                         override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, isInterface: Boolean) {
                             require((owner == "java/lang/Object" && name == "<init>" && descriptor == "()V") ||
-                                (owner == "com/goodcontent/runtimetestsupport/gameplay/GameplayCutDriver" && name == "suppressUnrelatedRelease" && descriptor == "()Z") ||
+                                (owner == "com/goodcontent/runtimetestsupport/gameplay/GameplayCutDriver" && name == "disarm" && descriptor == "()V") ||
                                 (owner == "com/goodcontent/runtimetestsupport/gameplay/GameplayCutDriver" && name == "stop" && descriptor == "(Lnet/minecraft/client/Minecraft;)V") ||
-                                (owner == "net/minecraft/client/Minecraft" && name in setOf("getInstance", "m_91087_") && descriptor == "()Lnet/minecraft/client/Minecraft;") ||
-                                (owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" && name == "cancel" && descriptor == "()V")) { "Unexpected hold-hook operation $owner.$name$descriptor" }
+                                (owner == "net/minecraft/client/Minecraft" && name in setOf("getInstance", "m_91087_") && descriptor == "()Lnet/minecraft/client/Minecraft;")) { "Unexpected hold-hook operation $owner.$name$descriptor" }
                         }
                     }
                 }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
-                require(priority == 2000 && injections == 2 && cancellableTargets == listOf("stopDestroyBlock") &&
+                require(priority == 2000 && injections == 2 && cancellableTargets.isEmpty() &&
                     targets.toSet() == setOf("startDestroyBlock", "stopDestroyBlock") && targets.size == 2) { "Hold hook escaped its reviewed release/new-target boundaries" }
             }
             // The offline launcher adapter is not a gameplay observer. It has one exact authlib
@@ -334,7 +337,10 @@ val verifyTestSupportIsolation by tasks.registering {
                                 require(name == "submitSpawnOnly" && descriptor == "(Lnet/minecraft/client/Minecraft;)Z") { "Unexpected onboarding action" }; actions++
                             } else if (owner == "com/goodcontent/scoutyourspawn/client/ClassSelectionState") require(name.startsWith("get")) { "Onboarding driver writes selection state" }
                             if (owner.startsWith("net/minecraft/") || owner.startsWith("net/minecraftforge/"))
-                                require(name in setOf("getInstance", "m_91087_", "getConnection", "m_91403_", "hasSingleplayerServer", "m_91091_",
+                                require((owner == "net/minecraft/client/multiplayer/ClientPacketListener" && name == "m_104910_" && descriptor == "()Lnet/minecraft/network/Connection;") ||
+                                    (owner == "net/minecraft/network/Connection" && name in setOf("isConnected", "m_129536_") && descriptor == "()Z") ||
+                                    (owner == "net/minecraft/client/player/LocalPlayer" && name in setOf("isAlive", "m_6084_") && descriptor == "()Z") ||
+                                    name in setOf("getInstance", "m_91087_", "getConnection", "m_91403_", "hasSingleplayerServer", "m_91091_",
                                     "getUUID", "m_20148_", "getGameProfile", "m_36316_", "getUser", "m_91094_", "getAccessToken", "m_92547_",
                                     "hasChunk", "m_7232_", "chunkPosition", "m_146902_", "isSpectator", "m_5833_", "isCreative", "m_7500_",
                                     "getPlayerMode", "m_105295_", "dimension", "m_46472_", "location", "m_135782_")) { "Onboarding driver calls native action $owner.$name" }

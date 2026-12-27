@@ -1,6 +1,6 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
-import com.goodcontent.betterairtightmachines.chemistry.AirtightUpgradeHolder;
+import com.bettercontent.betterairtightmachines.chemistry.AirtightUpgradeHolder;
 import com.google.gson.JsonObject;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import net.minecraft.client.Minecraft;

@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /** Read-only witnesses, not product-handler drivers. */
-@Mixin(value = com.goodcontent.betterburiedencounters.worldgen.ExplosionRemovalTracker.class, remap = false)
+@Mixin(value = com.bettercontent.betterburiedencounters.worldgen.ExplosionRemovalTracker.class, remap = false)
 public abstract class BuriedTrackerObservationMixin {
     @Inject(method = "watch", at = @At("RETURN"), require = 1)
     private static void worldHooks$watched(ServerLevel level, BlockPos pos, ResourceLocation id, CallbackInfo ci) {
