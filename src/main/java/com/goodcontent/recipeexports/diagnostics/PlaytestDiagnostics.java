@@ -18,10 +18,16 @@ public final class PlaytestDiagnostics {
         return ModList.get().getModContainerById(id)
                 .map(mod -> mod.getModInfo().getVersion().toString()).orElse("absent");
     }
+    // Opt-in only in the disposable dedicated test JVM. No filesystem work in normal play.
+    private static final boolean TEST_TICKS = Boolean.getBoolean("gc.fixture.monitorTicks");
     @SubscribeEvent public static void tick(TickEvent.ServerTickEvent event) {
+        if (TEST_TICKS) FixtureTickPulse.pulse(event.phase == TickEvent.Phase.START);
         if (event.phase == TickEvent.Phase.END && LOG.enabled("summary")) LOG.summary("server");
     }
-    @SubscribeEvent public static void stop(ServerStoppedEvent event) { LOG.reset("server"); }
+    @SubscribeEvent public static void stop(ServerStoppedEvent event) {
+        if (TEST_TICKS) FixtureTickPulse.close();
+        LOG.reset("server");
+    }
 
     private static String source() {
         var file = ModList.get().getModFileById("recipe_exports");
