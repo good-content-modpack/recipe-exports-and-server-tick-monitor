@@ -17,6 +17,7 @@ public final class DebugWorldProbe {
     private static final boolean DEBUG_MULTIPLAYER = Boolean.getBoolean("bc.pack_test.debug");
     private static int ticks;
     private static boolean completed;
+    private static boolean inventoryRequested;
     private static String lastPosition = "";
     private static final VerifyWorldExitRequest.Binding VERIFY_EXIT =
             VerifyWorldExitRequest.configured(System::getProperty).orElse(null);
@@ -61,6 +62,15 @@ public final class DebugWorldProbe {
     public static void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         Minecraft client = Minecraft.getInstance();
+        if (QualificationDump.RUN != null && !inventoryRequested && client.level != null && client.player != null
+                && java.nio.file.Files.isRegularFile(client.gameDirectory.toPath().resolve("pt-request"))) {
+            inventoryRequested = true;
+            try {
+                QualificationDump.client(client.level.registryAccess(), client.gameDirectory.toPath());
+            } catch (Exception error) {
+                RecipeGraphMod.LOGGER.error("PT client inventory failed", error);
+            }
+        }
         if (DEBUG_MULTIPLAYER && client.level != null && client.player != null) {
             var chunk = client.player.chunkPosition();
             String position = client.level.dimension().location() + " " + chunk.x + " " + chunk.z;

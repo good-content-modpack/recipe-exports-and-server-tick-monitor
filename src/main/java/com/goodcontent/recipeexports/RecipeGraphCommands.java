@@ -131,6 +131,10 @@ public final class RecipeGraphCommands {
                         }
                     })));
         }
+        if (QualificationDump.RUN != null) {
+            root.then(Commands.literal("pt-inventory").executes(context ->
+                    QualificationDump.server(context.getSource().getServer())));
+        }
         event.getDispatcher().register(root);
     }
 }
