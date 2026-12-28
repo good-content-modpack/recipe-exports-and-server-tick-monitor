@@ -105,14 +105,15 @@ class DiagnosticSupportBoundaryTest {
             """)), "exact live actor, mode, connection, candidate and target remain bound");
         assertTrue(code.contains(compact("""
             private static boolean valid(Minecraft mc) {
-                return target != null && System.nanoTime() < deadline && validInput(mc, target) && matches(mc, target, active);
+                return target != null && System.nanoTime() < deadline && validInput(mc, target) && mc.gameMode.isDestroying() && matches(mc, target, active);
             }
             public static void tick(Minecraft mc, long tick) {
                 if (target == null) return;
                 if (!valid(mc) || mc.level.getBlockState(target).isAir()) { stop(mc); return; }
                 if (tick <= lastTick) return;
                 lastTick = tick;
-                mc.gameMode.continueDestroyBlock(target, face);
+                boolean continuing = mc.gameMode.continueDestroyBlock(target, face);
+                if (!continuing || !mc.gameMode.isDestroying()) stop(mc);
             }
             public static boolean suppressIdleRelease(MultiPlayerGameMode mode, boolean attacking) {
                 Minecraft mc = Minecraft.getInstance();
@@ -124,13 +125,20 @@ class DiagnosticSupportBoundaryTest {
                 Run previous = active;
                 disarm();
                 if (previous != null && previous.mode() == mc.gameMode && previous.level() == mc.level
-                    && previous.connection() == mc.getConnection()) mc.gameMode.stopDestroyBlock();
+                    && previous.connection() == mc.getConnection() && mc.gameMode.isDestroying()) mc.gameMode.stopDestroyBlock();
             }
             """)), "explicit stop disarms before native release and never acts on a new connection");
         assertTrue(code.contains(compact("""
-            if (!validInput(mc, pos) || !matches(mc, pos, requested)) throw new IllegalStateException("held-cut binding drifted before start");
-            if (!mc.gameMode.startDestroyBlock(pos, direction)) throw new IllegalStateException("native held-cut start rejected");
-            target = pos.immutable(); face = direction; active = requested; lastTick = tick;
+            if (!validInput(mc, pos) || !matches(mc, pos, requested) || mc.gameMode.isDestroying())
+                throw new IllegalStateException("held-cut binding drifted or unrelated native cut already active");
+            boolean accepted = mc.gameMode.startDestroyBlock(pos, direction);
+            FixtureCutStart outcome = FixtureCutStart.admitted(accepted, mc.gameMode.isDestroying());
+            if (outcome == FixtureCutStart.REJECTED) throw new IllegalStateException("native held-cut start rejected");
+            if (outcome == FixtureCutStart.HELD) {
+                target = pos.immutable(); face = direction; active = requested; lastTick = tick;
+                deadline = System.nanoTime() + 90_000_000_000L;
+            }
+            return outcome;
             """)), "preflight must occur before native START; arming must occur after START");
         assertTrue(code.contains(compact("""
             if (!state.is(Blocks.OAK_LOG) && (species == null || !species.isValid()
@@ -145,7 +153,18 @@ class DiagnosticSupportBoundaryTest {
             assertTrue(code.contains(compact(guard)), guard);
         String gate = compact(plugin);
         assertTrue(gate.contains("enabled=explicitFixture(run,directory);"));
-        assertTrue(gate.contains("if(!enabled)returnfalse;if(gameplayMixin(target,mixin,System.getProperty(\"bc.pack_test.diagnostics.mode\",\"\"),Boolean.getBoolean(\"bc.pack_test.gameplay_client\")))returntrue;"));
+        assertTrue(gate.contains(compact("""
+            if (!enabled) return false;
+            if ("net.sombrius.thedeepvoid.procedures.IfPlayerFallsInVoidProcedure".equals(target)
+                    && "com.goodcontent.runtimetestsupport.mixin.diagnostics.DeepVoidControlMixin".equals(mixin)) {
+                if (!Boolean.getBoolean("bc.pack_test.deepvoid") || !"debug".equals(System.getProperty("bc.pack_test.diagnostics.mode"))) return false;
+                var loading = FMLLoader.getLoadingModList();
+                return loading != null && loading.getMods().stream().anyMatch(mod ->
+                        "the_deep_void".equals(mod.getModId()) && "1.99.6".equals(mod.getVersion().toString()));
+            }
+            if (gameplayMixin(target, mixin, System.getProperty("bc.pack_test.diagnostics.mode", ""),
+                    Boolean.getBoolean("bc.pack_test.gameplay_client"))) return true;
+            """)));
         assertTrue(gate.contains(compact("""
             public static boolean gameplayMixin(String target, String mixin, String mode, boolean requested) {
                 if (!requested || !"debug".equals(mode)) return false;

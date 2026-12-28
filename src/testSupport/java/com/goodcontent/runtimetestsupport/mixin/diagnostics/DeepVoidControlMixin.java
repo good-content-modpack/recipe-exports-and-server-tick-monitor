@@ -11,7 +11,7 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 
 /** Only the reviewed native END-tick config read receives a disposable negative control. */
 @Mixin(targets = "net.sombrius.thedeepvoid.procedures.IfPlayerFallsInVoidProcedure", remap = false)
-abstract class DeepVoidControlMixin {
+public abstract class DeepVoidControlMixin {
     @Redirect(method = "execute(Lnet/minecraftforge/eventbus/api/Event;DDLnet/minecraft/world/entity/Entity;)V",
             at = @At(value = "INVOKE", target = "Lnet/minecraftforge/common/ForgeConfigSpec$ConfigValue;get()Ljava/lang/Object;", ordinal = 0, remap = false),
             require = 1, allow = 1, remap = false)
