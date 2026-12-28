@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.TreeSet;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.FriendlyByteBuf;
@@ -33,6 +34,14 @@ final class QualificationDump {
         return out;
     }
 
+    // Packet ingredients refer to this run's registry IDs, not lexical key order.
+    private static <T> JsonObject ids(Registry<T> registry) {
+        var result = new JsonObject();
+        registry.entrySet().forEach(entry -> result.addProperty(entry.getKey().location().toString(),
+                registry.getId(entry.getValue())));
+        return result;
+    }
+
     private static JsonObject inventory(RegistryAccess access, String side) {
         var out = new JsonObject();
         out.addProperty("schema", "gc.pt.inventory.v1");
@@ -46,6 +55,7 @@ final class QualificationDump {
                 .forEach(registry -> {
                     var row = new JsonObject();
                     row.add("keys", GSON.toJsonTree(registry.keySet().stream().map(Object::toString).sorted().toList()));
+                    row.add("network_ids", ids(registry));
                     var tags = new JsonObject();
                     registry.getTags().forEach(pair -> tags.add(pair.getFirst().location().toString(),
                             GSON.toJsonTree(pair.getSecond().stream().map(holder ->
