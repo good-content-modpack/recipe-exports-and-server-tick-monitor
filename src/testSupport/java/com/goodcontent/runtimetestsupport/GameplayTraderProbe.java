@@ -45,7 +45,9 @@ public final class GameplayTraderProbe {
         final FixtureOwner owner;
         final Map<UUID, Visit> visits = new LinkedHashMap<>();
         FixtureAsset<ItemStack, ItemStack> funds;
-        long armedTick = -1;
+        long armedTick = -1, sampledTick = -1;
+        int sampledFunds;
+        RuntimeException sampleFailure;
         boolean finished;
         Observation(ServerPlayer actor) {
             this.actor = actor; server = actor.serverLevel().getServer();
@@ -115,19 +117,21 @@ public final class GameplayTraderProbe {
         }
         if (action.equals("trader-arm")) {
             if (observation == null) observation = new Observation(player);
-            if (observation.armedTick >= 0 || funds(player) < 10) fail("arm once after retaining threshold funds");
+            int armedFunds = funds(player);
+            if (observation.armedTick >= 0 || armedFunds < 10) fail("arm once after retaining threshold funds");
+            observation.sampledFunds = armedFunds;
             observation.armedTick = player.serverLevel().getGameTime();
             active = observation;
-            sample(observation); return report(observation);
+            return report(observation);
         }
         if (observation == null || observation.armedTick < 0) fail("missing matching trader observer");
-        sample(observation);
+        if (observation.sampleFailure != null) throw observation.sampleFailure;
         if (action.equals("trader-complete")) {
             if (observation.visits.size() < 2) fail("two successive actual production ordinary visits not observed");
             Visit first = observation.visits.values().iterator().next();
             if (!first.expiredRemoved || !first.oldPostRetired || !first.oldFireRetired || !first.ownedPostSeen || !first.ownedFireSeen)
                 fail("first visit lacks natural expiry/removal/owned post-fire retirement");
-            if (player.serverLevel().getGameTime() < first.expiry) fail("no actual elapsed native expiry");
+            if (observation.sampledTick < first.expiry) fail("no completed server END sample at native expiry");
             saveRestart(observation);
             observation.finished = true;
         } else if (!action.equals("trader-observe")) fail("unknown trader action");
@@ -138,10 +142,15 @@ public final class GameplayTraderProbe {
     public static void tick(TickEvent.ServerTickEvent event) {
         var observation = active;
         if (event.phase != TickEvent.Phase.END || observation == null || observation.server != event.getServer()
-                || observation.armedTick < 0 || observation.finished) return;
+                || observation.armedTick < 0 || observation.finished || observation.sampleFailure != null) return;
         var player = observation.actor;
-        if (event.getServer().getPlayerList().getPlayer(player.getUUID()) == player && eligible(player) && observation.matches(player))
-            sample(observation);
+        if (event.getServer().getPlayerList().getPlayer(player.getUUID()) == player && eligible(player) && observation.matches(player)) {
+            try {
+                sample(observation);
+            } catch (RuntimeException failure) {
+                observation.sampleFailure = failure;
+            }
+        }
     }
 
     @SubscribeEvent public static void stopped(ServerStoppedEvent event) {
@@ -159,7 +168,8 @@ public final class GameplayTraderProbe {
         UUID playerId = player.getUUID();
         ServerLevel level = player.serverLevel();
         if (!level.dimension().equals(Level.OVERWORLD)) fail("anchor left ordinary visit dimension");
-        if (funds(player) < 10) fail("threshold funds were lost during natural arrival soak");
+        int observedFunds = funds(player);
+        if (observedFunds < 10) fail("threshold funds were lost during natural arrival soak");
         long now = level.getGameTime();
         int nearby = 0;
         List<BlockPos> activeFires = new ArrayList<>();
@@ -208,6 +218,8 @@ public final class GameplayTraderProbe {
             if (visit.fire != null && level.hasChunkAt(visit.fire))
                 visit.oldFireRetired = level.getBlockState(visit.fire).isAir() || activeFires.contains(visit.fire);
         }
+        observation.sampledFunds = observedFunds;
+        observation.sampledTick = now;
     }
 
     private static Path restartPath(ServerPlayer player) {
@@ -299,7 +311,6 @@ public final class GameplayTraderProbe {
         return total;
     }
     private static Map<String, Object> report(Observation observation) {
-        var player = observation.actor;
         List<Map<String, Object>> rows = new ArrayList<>();
         for (Visit v : observation.visits.values()) {
             Map<String, Object> row = new LinkedHashMap<>();
@@ -312,8 +323,9 @@ public final class GameplayTraderProbe {
             row.put("fire", v.fire == null ? "unobserved" : v.fire.toShortString()); rows.add(row);
         }
         return Map.of("history_origin", "native_production_spawner_observation", "armed_native_tick", observation.armedTick,
-                "current_native_tick", player.serverLevel().getGameTime(), "funds_origin", "authored_inventory_fixture_not_pickup_history",
-                "loose_currency", funds(player), "visits", rows, "complete", observation.finished,
+                "current_native_tick", observation.sampledTick, "sample_pending", observation.sampledTick < 0,
+                "funds_origin", "authored_inventory_fixture_not_pickup_history",
+                "loose_currency", observation.sampledFunds, "visits", rows, "complete", observation.finished,
                 "selection_scope", "observed_actual_names_only_not_all_eight_weight_distribution_acceptance");
     }
     private static void fail(String reason) { throw new IllegalStateException("gameplay trader: " + reason); }

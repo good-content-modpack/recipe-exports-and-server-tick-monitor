@@ -18,10 +18,14 @@ final class DimensionRegistryEvidence {
                 && registrySize == registered.size();
         boolean setsMatch = registryAvailable && registered.equals(loadedIds)
                 && loaded.size() == loadedIds.size();
-        TreeSet<String> notLoaded = new TreeSet<>(registered);
-        notLoaded.removeAll(loadedIds);
-        TreeSet<String> notRegistered = new TreeSet<>(loadedIds);
-        notRegistered.removeAll(registered);
+        TreeSet<String> notLoaded = new TreeSet<>();
+        TreeSet<String> notRegistered = new TreeSet<>();
+        if (registryAvailable) {
+            notLoaded.addAll(registered);
+            notLoaded.removeAll(loadedIds);
+            notRegistered.addAll(loadedIds);
+            notRegistered.removeAll(registered);
+        }
 
         boolean allRegisteredLoaded = countMatches && notLoaded.isEmpty() && loaded.size() == loadedIds.size();
         if (!registryAvailable) {

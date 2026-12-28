@@ -1,5 +1,6 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureCutStart;
 import com.google.gson.JsonObject;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
@@ -23,7 +24,7 @@ public final class GameplayCutDriver {
                        BlockState state, String run, String nonce, String candidate) {}
     private static long deadline, lastTick = -1;
     private GameplayCutDriver() {}
-    public static void start(Minecraft mc, JsonObject request, BlockPos pos, Direction direction, long tick) {
+    public static FixtureCutStart start(Minecraft mc, JsonObject request, BlockPos pos, Direction direction, long tick) {
         if (!Boolean.getBoolean("bc.pack_test.gameplay_client") || mc.player == null
                 || !"bc.gameplay_client_request.v1".equals(request.get("schema").getAsString())
                 || !mc.player.getUUID().toString().equals(request.get("player").getAsString())
@@ -48,11 +49,18 @@ public final class GameplayCutDriver {
         var requested = new Run(mc.player, mc.level, mc.getConnection(), mc.gameMode, state,
                 request.get("run").getAsString(), request.get("nonce").getAsString(), client);
         stop(mc);
-        if (!validInput(mc, pos) || !matches(mc, pos, requested)) throw new IllegalStateException("held-cut binding drifted before start");
-        // Start hook disarms any previous drive. Only arm after native start returns.
-        if (!mc.gameMode.startDestroyBlock(pos, direction)) throw new IllegalStateException("native held-cut start rejected");
-        target = pos.immutable(); face = direction; active = requested; lastTick = tick;
-        deadline = System.nanoTime() + 90_000_000_000L;
+        if (!validInput(mc, pos) || !matches(mc, pos, requested) || mc.gameMode.isDestroying())
+            throw new IllegalStateException("held-cut binding drifted or unrelated native cut already active");
+        // Start hook disarms any previous drive. An instant native break is
+        // accepted without attaching a driver to a finished destruction.
+        boolean accepted = mc.gameMode.startDestroyBlock(pos, direction);
+        FixtureCutStart outcome = FixtureCutStart.admitted(accepted, mc.gameMode.isDestroying());
+        if (outcome == FixtureCutStart.REJECTED) throw new IllegalStateException("native held-cut start rejected");
+        if (outcome == FixtureCutStart.HELD) {
+            target = pos.immutable(); face = direction; active = requested; lastTick = tick;
+            deadline = System.nanoTime() + 90_000_000_000L;
+        }
+        return outcome;
     }
     private static boolean validInput(Minecraft mc, BlockPos pos) {
         return GameplayClientProbe.observing()
@@ -74,7 +82,8 @@ public final class GameplayCutDriver {
                 && session.candidate().equals(System.getProperty("bc.pack_test.diagnostics.client_sha256"));
     }
     private static boolean valid(Minecraft mc) {
-        return target != null && System.nanoTime() < deadline && validInput(mc, target) && matches(mc, target, active);
+        return target != null && System.nanoTime() < deadline && validInput(mc, target)
+                && mc.gameMode.isDestroying() && matches(mc, target, active);
     }
     /** Called at most once per actual ClientTick END, never from rendering or polling frequency. */
     public static void tick(Minecraft mc, long tick) {
@@ -82,19 +91,22 @@ public final class GameplayCutDriver {
         if (!valid(mc) || mc.level.getBlockState(target).isAir()) { stop(mc); return; }
         if (tick <= lastTick) return;
         lastTick = tick;
-        mc.gameMode.continueDestroyBlock(target, face);
+        boolean continuing = mc.gameMode.continueDestroyBlock(target, face);
+        if (!continuing || !mc.gameMode.isDestroying()) stop(mc);
     }
     /** Suppress only Minecraft.continueAttack's idle release, never explicit native aborts. */
     public static boolean suppressIdleRelease(MultiPlayerGameMode mode, boolean attacking) {
         Minecraft mc = Minecraft.getInstance();
         return !attacking && active != null && active.mode() == mode && valid(mc);
     }
-    public static boolean active() { return target != null; }
+    public static boolean activeFor(Minecraft mc, BlockPos position, Direction direction) {
+        return FixtureCutStart.activeFor(target, face, position, direction, () -> valid(mc));
+    }
     public static void stop(Minecraft mc) {
         Run previous = active;
         disarm();
         if (previous != null && previous.mode() == mc.gameMode && previous.level() == mc.level
-                && previous.connection() == mc.getConnection()) mc.gameMode.stopDestroyBlock();
+                && previous.connection() == mc.getConnection() && mc.gameMode.isDestroying()) mc.gameMode.stopDestroyBlock();
     }
     public static void disarm() { target = null; face = null; active = null; deadline = 0; lastTick = -1; }
 }

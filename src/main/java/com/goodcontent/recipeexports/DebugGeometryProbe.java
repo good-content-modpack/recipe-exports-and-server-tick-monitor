@@ -10,6 +10,7 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -51,7 +52,25 @@ final class DebugGeometryProbe {
         result.add("blocks", blocks);
         Path output = level.getServer().getServerDirectory().toPath().resolve("generated/runtime-dumps/geometry/" + id + ".json");
         Files.createDirectories(output.getParent());
-        Files.writeString(output, new GsonBuilder().setPrettyPrinting().create().toJson(result));
+        var json = new GsonBuilder().setPrettyPrinting().create().toJson(result);
+        publish(output, temporary -> Files.writeString(temporary, json));
         return output;
+    }
+
+    @FunctionalInterface
+    interface CensusWriter {
+        void write(Path temporary) throws IOException;
+    }
+
+    static void publish(Path output, CensusWriter writer) throws IOException {
+        Path temporary = Files.createTempFile(output.getParent(), ".geometry-", ".partial");
+        try {
+            writer.write(temporary);
+            Files.move(temporary, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException | RuntimeException failure) {
+            try { Files.deleteIfExists(temporary); }
+            catch (IOException | RuntimeException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
     }
 }

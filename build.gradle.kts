@@ -1,3 +1,6 @@
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.util.zip.ZipFile
 import org.objectweb.asm.*
 
@@ -110,14 +113,34 @@ tasks.processResources {
 
 tasks.named<Jar>("jar") {
     exclude("better_runtime_test_support.*")
+    destinationDirectory.set(layout.buildDirectory.dir("production-intermediate"))
     finalizedBy("reobfJar")
 }
 
-val stageRuntimeJar by tasks.registering(Copy::class) {
+val reobfuscatedRuntime = layout.buildDirectory.file("reobfJar/output.jar")
+val stagedRuntime = layout.buildDirectory.file(base.archivesName.map { "libs/$it-$version.jar" })
+tasks.configureEach {
+    if (name == "reobfJar") doFirst { Files.deleteIfExists(reobfuscatedRuntime.get().asFile.toPath()) }
+}
+val stageRuntimeJar by tasks.registering {
     dependsOn(tasks.named("reobfJar"))
-    from(layout.buildDirectory.file("reobfJar/output.jar"))
-    into(layout.buildDirectory.dir("libs"))
-    rename { "${base.archivesName.get()}-$version.jar" }
+    inputs.file(reobfuscatedRuntime)
+    outputs.file(stagedRuntime)
+    doLast {
+        val source = reobfuscatedRuntime.get().asFile.toPath()
+        require(Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS) && Files.size(source) > 0) {
+            "Missing exact reobfuscated runtime JAR: $source"
+        }
+        val target = stagedRuntime.get().asFile.toPath()
+        Files.createDirectories(target.parent)
+        val incoming = Files.createTempFile(target.parent, ".runtime-", ".jar")
+        try {
+            Files.copy(source, incoming, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(incoming, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(incoming)
+        }
+    }
 }
 
 tasks.named("assemble") { dependsOn(stageRuntimeJar) }
@@ -137,8 +160,7 @@ val testSupport = sourceSets.create("testSupport") {
 configurations[testSupport.compileOnlyConfigurationName].extendsFrom(configurations.compileOnly.get())
 // ForgeGradle resolves every fg.deobf dependency through a shared __obfuscated configuration.
 // Do not make ordinary production/unit builds resolve the optional nonshipping supplement's SDKs.
-val withTestSupport = providers.gradleProperty("withTestSupport").map(String::toBoolean).getOrElse(false) ||
-    gradle.startParameter.taskNames.any { it.substringAfterLast(':').contains("testSupport", ignoreCase = true) }
+val withTestSupport = providers.gradleProperty("withTestSupport").map(String::toBooleanStrict).getOrElse(false)
 if (!withTestSupport) {
     // ForgeGradle may wire source-set compilation into ordinary test/reobfuscation graphs.
     // Keep the optional native sources/resources out of those graphs, not merely their SDKs.
@@ -184,9 +206,11 @@ if (withTestSupport) {
     reobf { create("testSupportJar") { libraries.from(sourceSets.main.get().output, sourceSets.main.get().compileClasspath, testSupport.compileClasspath) } }
     testSupportJar { finalizedBy("reobfTestSupportJar") }
     tasks.named("reobfTestSupportJar") { mustRunAfter(stageRuntimeJar) }
+} else {
+    tasks.register("reobfTestSupportJar") { description = "Native fixture remapping (requires -PwithTestSupport=true)" }
 }
 val verifyTestSupportIsolation by tasks.registering {
-    dependsOn(tasks.named("reobfJar"), tasks.named("reobfTestSupportJar"))
+    if (withTestSupport) dependsOn(tasks.named("reobfJar"), tasks.named("reobfTestSupportJar"))
     doLast {
         ZipFile(layout.buildDirectory.file("reobfJar/output.jar").get().asFile).use { jar ->
             require(jar.entries().asSequence().none { it.name.contains("runtimetestsupport") || it.name.contains("better_runtime_test_support") }) { "Diagnostic supplement leaked into production" }
@@ -352,6 +376,13 @@ val verifyTestSupportIsolation by tasks.registering {
             }
             require(jar.entries().asSequence().filter { it.name.endsWith(".class") }.all { it.name.startsWith("com/goodcontent/runtimetestsupport/") }) { "Non-diagnostic class in support" }
         }
+    }
+}
+if (!withTestSupport) gradle.taskGraph.whenReady {
+    val nativeArtifacts = setOf(testSupportJar.get().path, verifyTestSupportIsolation.get().path,
+        tasks.named("reobfTestSupportJar").get().path)
+    if (allTasks.any { it.path in nativeArtifacts }) {
+        throw GradleException("Native test support requires explicit -PwithTestSupport=true and the pinned providers")
     }
 }
 tasks.named("check") { if (withTestSupport) dependsOn(verifyTestSupportIsolation) }

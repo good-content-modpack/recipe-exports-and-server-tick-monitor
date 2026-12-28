@@ -4,7 +4,13 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureProbeRequest;
+import com.goodcontent.runtimetestsupport.fixture.FixtureReceipt;
+import com.goodcontent.runtimetestsupport.fixture.ProbeObservationWindow;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.Screenshot;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -14,6 +20,7 @@ import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.sound.PlaySoundEvent;
 import net.minecraftforge.client.event.sound.SoundEvent.SoundSourceEvent;
 import net.minecraftforge.event.TickEvent;
@@ -26,12 +33,12 @@ import org.lwjgl.opengl.GL20;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /** Nonshipping native observations and explicitly authored native interactions. No preview renderer,
@@ -40,7 +47,11 @@ import java.util.UUID;
 public final class GameplayClientProbe {
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
     private static final boolean ENABLED = Boolean.getBoolean("bc.pack_test.gameplay_client");
-    private static final Map<String, Long> PARTICLES = new LinkedHashMap<>();
+    private static final ProbeObservationWindow WINDOW = new ProbeObservationWindow();
+    private static final Set<String> LOCAL_ACTIONS = Set.of("arm", "capture", "look", "start-cut", "continue-cut", "stop-cut", "use-block", "close-menu",
+            "bee-window-start", "bee-window-observe", "bee-window-finish", "plant-stock-ready", "emi-personal-open", "emi-equipment-ready",
+            "emi-menu-ready", "emi-order", "emi-snapshot-held", "emi-snapshot-reopen", "emi-inputs-ready", "emi-explicit-focus", "emi-fill",
+            "lifecycle-respawn", "lifecycle-observe", "exit", "stop");
     private static final List<Map<String, Object>> SOUNDS = new ArrayList<>();
     private static final List<Map<String, Object>> SOURCES = new ArrayList<>();
     private static final List<Map<String, Object>> CUTS = new ArrayList<>();
@@ -48,9 +59,10 @@ public final class GameplayClientProbe {
     private static int sequence;
     private static volatile long ticks;
     private static long frames, startedTick;
-    private static volatile boolean stopped;
-    private static JsonObject pending;
-    private static long pendingFrame;
+    private record Capture(JsonObject input, long frame, long startedNanos, ClientLevel level, LocalPlayer player) {
+        boolean current(Minecraft mc) { return mc.level == level && mc.player == player && mc.gameMode != null; }
+    }
+    private static Capture pending;
     private static long soundsDropped, sourcesDropped, cutsDropped, particleSamplesDropped;
     private static final List<Map<String, Object>> COMPAT_CHIPS = new ArrayList<>();
     private static long chipSamplesDropped, chipAttributionDeadline;
@@ -71,13 +83,13 @@ public final class GameplayClientProbe {
         if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) throw new IllegalStateException("missing gameplay bridge");
         return dir;
     }
-    public static boolean observing() { return ENABLED && !stopped; }
-    public static synchronized long nativeParticleCount(String type) { return PARTICLES.getOrDefault(type, 0L); }
+    public static boolean observing() { return ENABLED && WINDOW.open(); }
+    public static synchronized long nativeParticleCount(String type) { return WINDOW.lifetimeParticleCount(type); }
 
     /** Called only by the native ParticleEngine observer, never creates or replaces particles. */
     public static synchronized void particle(String type, double x, double y, double z) {
         if (!observing()) return;
-        PARTICLES.merge(type, 1L, Long::sum);
+        WINDOW.particle(type);
         if (PARTICLE_SAMPLES.size() < 256) PARTICLE_SAMPLES.add(Map.of("tick", ticks, "nanos", System.nanoTime(), "type", type, "x", x, "y", y, "z", z));
         else particleSamplesDropped++;
     }
@@ -114,6 +126,7 @@ public final class GameplayClientProbe {
      * event thread, before acquiring the evidence lock. No context swaps or OpenAL error clearing. */
     @SubscribeEvent
     public static void sourceStarted(SoundSourceEvent event) {
+        long generation = WINDOW.generation();
         if (!observing()) return;
         boolean playing = event.getChannel().playing();
         long now = System.nanoTime(), tick = ticks;
@@ -129,6 +142,7 @@ public final class GameplayClientProbe {
         row.put("verdict", playing ? "NATIVE_CUE_SOURCE_PLAYING" : "NATIVE_SOURCE_NOT_PLAYING");
         row.put("effective_channel_gain", "UNKNOWN: no public getter; no private fields read");
         synchronized (GameplayClientProbe.class) {
+            if (!WINDOW.admitSource(generation)) return;
             if (SOURCES.size() < 4096) SOURCES.add(row); else sourcesDropped++;
         }
     }
@@ -136,16 +150,22 @@ public final class GameplayClientProbe {
     public static synchronized void tick(TickEvent.ClientTickEvent event) throws Exception {
         if (!ENABLED || event.phase != TickEvent.Phase.END) return;
         ticks++;
-        GameplayCutDriver.tick(Minecraft.getInstance(), ticks);
+        var mc = Minecraft.getInstance();
+        retireColony(() -> ColonyClientProbe.tick(mc));
         Path root = bridge();
+        if (pending != null) {
+            if (!pending.current(mc) || System.nanoTime() - pending.startedNanos() >= 30_000_000_000L)
+                losePending(root, "gameplay capture player/world changed or render deadline expired");
+            return;
+        }
+        GameplayCutDriver.tick(mc, ticks);
         Path request = root.resolve("gameplay-client.request");
-        if (pending != null || !Files.exists(request, LinkOption.NOFOLLOW_LINKS)) return;
+        if (!Files.exists(request, LinkOption.NOFOLLOW_LINKS)) return;
         if (!Files.isRegularFile(request, LinkOption.NOFOLLOW_LINKS) || Files.size(request) > 4096)
             throw new IllegalStateException("invalid gameplay client request file");
         JsonObject input = JsonParser.parseString(Files.readString(request)).getAsJsonObject();
-        var mc = Minecraft.getInstance();
-        int next = input.get("sequence").getAsInt();
-        String label = input.get("label").getAsString();
+        int next = Math.toIntExact(FixtureReceipt.integer(input, "sequence"));
+        String label = FixtureReceipt.text(input, "label");
         if (!"bc.gameplay_client_request.v1".equals(input.get("schema").getAsString())
                 || !run().equals(input.get("run").getAsString()) || !nonce().equals(input.get("nonce").getAsString())
                 || !System.getProperty("bc.pack_test.diagnostics.client_sha256").equals(input.get("client_sha256").getAsString())
@@ -155,24 +175,38 @@ public final class GameplayClientProbe {
                 || next <= sequence || !label.matches("[A-Za-z0-9_.-]{1,80}"))
             throw new IllegalStateException("gameplay client request identity/replay mismatch");
         String action = input.get("action").getAsString();
-        if (!List.of("arm", "capture", "look", "start-cut", "continue-cut", "stop-cut", "use-block", "close-menu", "bee-window-start", "bee-window-observe", "bee-window-finish", "plant-stock-ready", "emi-personal-open", "emi-equipment-ready", "emi-menu-ready", "emi-order", "emi-snapshot-held", "emi-snapshot-reopen", "emi-inputs-ready", "emi-explicit-focus", "emi-fill", "lifecycle-respawn", "lifecycle-observe", "exit", "stop").contains(action))
-            throw new IllegalStateException("unknown gameplay client action");
-        if (stopped) throw new IllegalStateException("gameplay client session already stopped");
-        Files.move(request, root.resolve("gameplay-client-" + next + "-" + label + ".consumed"));
+        FixtureProbeRequest.requireAction(action, LOCAL_ACTIONS, NativeKineticOverloadClientProbe.ACTIONS,
+                SystemsInteractionClientProbe.ACTIONS, WorldHooksInteractionClientProbe.ACTIONS);
+        if (!WINDOW.open()) throw new IllegalStateException("gameplay client session already stopped");
+        FixtureProbeRequest.claim(request, "gameplay-client", run(), nonce(), next, label);
         sequence = next;
+        try {
+            if (!dispatch(root, input, mc, action)) return;
+        } catch (Exception failure) {
+            fail(root, input, failure);
+            return;
+        }
+        if (action.equals("exit")) mc.stop();
+    }
+
+    private static boolean dispatch(Path root, JsonObject input, Minecraft mc, String action) throws Exception {
         Map<String, Object> result = identity(input);
+        String label = input.get("label").getAsString();
         if (action.equals("arm")) {
             // Startup/login observations are first checkpointed, not silently discarded.
             result.put("prior_window", observations());
             GameplayCutDriver.stop(mc);
-            PARTICLES.clear(); SOUNDS.clear(); SOURCES.clear(); CUTS.clear(); PARTICLE_SAMPLES.clear(); COMPAT_CHIPS.clear();
+            WINDOW.arm(); SOUNDS.clear(); SOURCES.clear(); CUTS.clear(); PARTICLE_SAMPLES.clear(); COMPAT_CHIPS.clear();
             soundsDropped = sourcesDropped = cutsDropped = particleSamplesDropped = chipSamplesDropped = 0; startedTick = ticks;
             chipAttributionDeadline = label.matches("v[12]-cut-(log|dt)-arm") ? System.nanoTime() + 90_000_000_000L : 0;
         } else if (action.equals("capture")) {
-            pending = input; pendingFrame = frames; return;
+            pending = new Capture(input, frames, System.nanoTime(), mc.level, mc.player);
+            return false;
         } else if (action.equals("stop") || action.equals("exit")) {
-            GameplayCutDriver.stop(mc);
-            result.put("observations", observations()); stopped = true;
+            var cleanup = FixtureCleanup.attemptAll(null, () -> GameplayCutDriver.stop(mc),
+                    () -> result.put("colony_window_aborted", ColonyClientProbe.abort(mc)));
+            result.put("observations", observations()); WINDOW.stop();
+            if (cleanup != null) throw cleanup;
         } else {
             boolean colonyUnloadPosition = action.startsWith("bee-window-") && Math.abs(mc.player.getX() - 999488) < 2
                     && Math.abs(mc.player.getZ() - 1000000) < 2 && Math.abs(mc.player.getY() - 316) < 4
@@ -212,7 +246,7 @@ public final class GameplayClientProbe {
             } else if (action.equals("emi-explicit-focus")) {
                 result.put("native_probe", EmiClientProbe.explicitFocus(mc));
             } else if (action.equals("emi-fill")) {
-                result.put("native_probe", EmiClientProbe.fill(mc, input.get("separate").getAsBoolean()));
+                result.put("native_probe", EmiClientProbe.fill(mc));
             } else if (action.equals("bee-window-start")) {
                 if (input.has("expected_native_rgb") != input.has("expected_species_id"))
                     throw new IllegalStateException("Native color expectation requires both species and RGB receipt fields");
@@ -245,9 +279,9 @@ public final class GameplayClientProbe {
                     throw new IllegalStateException("authored native action exceeds six-block local reach");
                 Direction face = Direction.valueOf(input.has("face") ? input.get("face").getAsString() : "UP");
                 result.put("block_before", mc.level.getBlockState(pos).toString());
-                if (action.equals("start-cut")) GameplayCutDriver.start(mc, input, pos, face, ticks);
+                if (action.equals("start-cut")) result.put("native_cut_start", GameplayCutDriver.start(mc, input, pos, face, ticks).name());
                 if (action.equals("start-cut") || action.equals("continue-cut")) {
-                    result.put("authored_driver_active", GameplayCutDriver.active());
+                    result.put("authored_driver_active", GameplayCutDriver.activeFor(mc, pos, face));
                     result.put("driver_mutation", "reviewed test-only suppression of unrelated no-input release; public native continue once per actual ClientTick END, fixed 90-second deadline; no synthetic input");
                 }
                 if (action.equals("use-block")) result.put("native_result", mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND,
@@ -258,8 +292,40 @@ public final class GameplayClientProbe {
             }
         }
         write(root, input, result);
-        if (action.equals("exit")) mc.stop();
+        return true;
     }
+
+    private static void fail(Path root, JsonObject input, Exception error) throws Exception {
+        var cleanup = FixtureCleanup.attemptAll(null, () -> ColonyClientProbe.abort(Minecraft.getInstance()));
+        if (cleanup != null && cleanup != error) error.addSuppressed(cleanup);
+        Map<String, Object> result = identity(input);
+        result.put("status", "failed"); result.put("passed", false);
+        result.put("error", error.toString());
+        try { write(root, input, result); }
+        catch (Exception publication) { error.addSuppressed(publication); throw error; }
+    }
+
+    private static void losePending(Path root, String reason) throws Exception {
+        Capture lost = pending;
+        pending = null;
+        if (lost != null) fail(root, lost.input(), new IllegalStateException(reason));
+    }
+
+    private static void retireColony(Runnable cleanup) {
+        try { cleanup.run(); }
+        catch (RuntimeException problem) { com.mojang.logging.LogUtils.getLogger().error("Colony fixture restoration failed", problem); }
+    }
+
+    @SubscribeEvent public static synchronized void loggedOut(ClientPlayerNetworkEvent.LoggingOut event) throws Exception {
+        if (!ENABLED) return;
+        retireColony(() -> ColonyClientProbe.abort(Minecraft.getInstance()));
+        if (pending != null) losePending(bridge(), "gameplay capture disconnected before completion");
+    }
+
+    @SubscribeEvent public static synchronized void shuttingDown(net.minecraftforge.event.GameShuttingDownEvent event) {
+        if (ENABLED) retireColony(() -> ColonyClientProbe.abort(Minecraft.getInstance()));
+    }
+
     private static void requireFixturePosition(Minecraft mc) {
         if (!mc.level.dimension().location().toString().equals("minecraft:overworld")
                 || Math.abs(mc.player.getX() - 1_000_000) > 128 || Math.abs(mc.player.getZ() - 1_000_000) > 128
@@ -270,14 +336,22 @@ public final class GameplayClientProbe {
     public static synchronized void render(TickEvent.RenderTickEvent event) throws Exception {
         if (!ENABLED || event.phase != TickEvent.Phase.END) return;
         frames++;
-        if (pending == null || frames <= pendingFrame + 1) return;
+        if (pending == null || frames <= pending.frame() + 1) return;
         var mc = Minecraft.getInstance();
-        JsonObject input = pending;
-        if (mc.player == null || mc.level == null || !mc.player.getUUID().toString().equals(input.get("player").getAsString()))
-            throw new IllegalStateException("gameplay capture player disappeared");
+        Capture capture = pending;
+        pending = null;
         Path root = bridge();
+        try {
+            if (!capture.current(mc) || System.nanoTime() - capture.startedNanos() >= 30_000_000_000L)
+                throw new IllegalStateException("gameplay capture disconnected or exceeded render budget");
+            renderCapture(root, capture.input(), mc);
+        } catch (Exception failure) { fail(root, capture.input(), failure); }
+    }
+
+    private static void renderCapture(Path root, JsonObject input, Minecraft mc) throws Exception {
         Path image = root.resolve(stem(input) + ".png");
         if (Files.exists(image, LinkOption.NOFOLLOW_LINKS)) throw new IllegalStateException("capture overwrite");
+        var shader=GameplayShaderObservation.observe(input.has("require_shader") && FixtureReceipt.flag(input, "require_shader"));
         try (var pixels = Screenshot.takeScreenshot(mc.getMainRenderTarget())) { pixels.writeToFile(image); }
         Map<String, Object> result = identity(input);
         result.put("framebuffer", image.getFileName().toString());
@@ -286,7 +360,7 @@ public final class GameplayClientProbe {
         result.put("renderer", Map.of("vendor", GL11.glGetString(GL11.GL_VENDOR), "renderer", GL11.glGetString(GL11.GL_RENDERER),
                 "version", GL11.glGetString(GL11.GL_VERSION), "gl_current_program", GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM)));
         result.put("native_post_effect", mc.gameRenderer.currentEffect() == null ? "none" : mc.gameRenderer.currentEffect().getName());
-        result.put("third_party_shader_state", GameplayShaderObservation.observe(input.has("require_shader") && input.get("require_shader").getAsBoolean()));
+        result.put("third_party_shader_state", shader);
         result.put("installed_mods", ModList.get().getMods().stream().map(m -> m.getModId() + "@" + m.getVersion()).sorted().toList());
         result.put("screen_class", mc.screen == null ? "none" : mc.screen.getClass().getName());
         result.put("menu_class", mc.player.containerMenu.getClass().getName());
@@ -308,7 +382,7 @@ public final class GameplayClientProbe {
                     "shape_boxes", state.getShape(mc.level, pos).toAabbs().stream().map(Object::toString).toList()));
         }
         result.put("local_native_block_shapes", blocks); result.put("observations", observations());
-        write(root, input, result); pending = null;
+        write(root, input, result);
     }
     private static Map<String, Object> identity(JsonObject input) {
         Map<String, Object> row = new LinkedHashMap<>();
@@ -316,7 +390,7 @@ public final class GameplayClientProbe {
         Map<String, String> binding = new LinkedHashMap<>();
         for (String kind : new String[]{"client", "server", "runtime", "support"}) binding.put(kind + "_sha256", System.getProperty("bc.pack_test.diagnostics." + kind + "_sha256"));
         row.put("candidate_binding", binding);
-        row.put("sequence", sequence); row.put("label", input.get("label").getAsString()); row.put("action", input.get("action").getAsString());
+        row.put("sequence", FixtureReceipt.integer(input, "sequence")); row.put("label", input.get("label").getAsString()); row.put("action", input.get("action").getAsString());
         row.put("player", input.get("player").getAsString()); row.put("utc", Instant.now().toString()); row.put("tick", ticks); row.put("frame", frames);
         row.put("audio_backend_environment", System.getenv().getOrDefault("ALSOFT_DRIVERS", "unspecified"));
         row.put("physical_audio_verdict", "NOT_PERFORMED");
@@ -328,8 +402,9 @@ public final class GameplayClientProbe {
     private static Map<String, Object> observations() {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("native_source_events", new ArrayList<>(SOURCES)); result.put("native_sources_dropped", sourcesDropped);
+        result.put("native_source_callbacks_rejected_across_windows", WINDOW.lateSources());
         result.put("compat_chip_samples", new ArrayList<>(COMPAT_CHIPS)); result.put("compat_chip_samples_dropped", chipSamplesDropped);
-        result.putAll(Map.of("start_tick", startedTick, "end_tick", ticks, "native_particle_counts", new LinkedHashMap<>(PARTICLES),
+        result.putAll(Map.of("start_tick", startedTick, "end_tick", ticks, "native_particle_counts", WINDOW.particles(),
                 "native_particle_samples", new ArrayList<>(PARTICLE_SAMPLES), "sound_dispatch_events", new ArrayList<>(SOUNDS),
                 "native_cut_calls", new ArrayList<>(CUTS), "sounds_dropped", soundsDropped, "cut_calls_dropped", cutsDropped,
                 "particle_samples_dropped", particleSamplesDropped,
@@ -338,8 +413,6 @@ public final class GameplayClientProbe {
     }
     private static String stem(JsonObject input) { return "gameplay-client-" + input.get("sequence").getAsInt() + "-" + input.get("label").getAsString(); }
     private static void write(Path root, JsonObject input, Map<String, Object> result) throws Exception {
-        Path pendingOutput = root.resolve(stem(input) + ".output-pending");
-        Files.writeString(pendingOutput, JSON.toJson(result), StandardOpenOption.CREATE_NEW);
-        Files.move(pendingOutput, root.resolve(stem(input) + ".json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        FixtureProbeRequest.publish(root.resolve(stem(input) + ".json"), JSON.toJson(result));
     }
 }

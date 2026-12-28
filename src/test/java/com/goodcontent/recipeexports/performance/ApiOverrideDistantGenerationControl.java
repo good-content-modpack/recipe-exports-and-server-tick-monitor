@@ -18,13 +18,23 @@ public final class ApiOverrideDistantGenerationControl implements DistantGenerat
     @Override public boolean baseEnabled() { return Boolean.TRUE.equals(setting.trueValue()); }
 
     @Override public boolean overrideActive() {
-        return ownedOverride && Boolean.FALSE.equals(setting.apiValue());
+        return stillOwns(setting.apiValue());
+    }
+
+    private boolean stillOwns(Boolean current) {
+        // The API exposes only the value, so only a detectable replacement can revoke ownership.
+        if (!Boolean.FALSE.equals(current)) ownedOverride = false;
+        return ownedOverride;
     }
 
     @Override
     public boolean pause() {
-        if (!baseEnabled() || !setting.canBeOverridden()) return false;
-        if (setting.apiValue() != null && !ownedOverride) return false;
+        boolean canInstall = baseEnabled() && setting.canBeOverridden();
+        Boolean current = setting.apiValue();
+        boolean owned = stillOwns(current);
+        if (!canInstall) return false;
+        if (owned) return true;
+        if (current != null) return false;
         if (!setting.set(false)) return false;
         ownedOverride = true;
         return true;
@@ -32,9 +42,9 @@ public final class ApiOverrideDistantGenerationControl implements DistantGenerat
 
     @Override
     public void resume() {
-        if (!ownedOverride) return;
-        setting.clear();
-        ownedOverride = false;
+        if (!stillOwns(setting.apiValue())) return;
+        if (setting.clear()) ownedOverride = false;
+        else stillOwns(setting.apiValue());
     }
 
     @Override public String description() { return description; }

@@ -2,18 +2,22 @@ package com.goodcontent.runtimetestsupport.gameplay;
 
 import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.goodcontent.runtimetestsupport.fixture.FixtureOwner;
+import com.goodcontent.runtimetestsupport.fixture.FixturePoisonHealth;
 import dev.ghen.thirst.foundation.common.capability.ModCapabilities;
 import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraftforge.event.entity.living.LivingDamageEvent;
 import net.minecraftforge.event.entity.living.LivingEntityUseItemEvent;
+import net.minecraftforge.event.entity.living.LivingHealEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.EventPriority;
@@ -42,6 +46,8 @@ public final class PlantDrinkProbe {
         final Item item;
         final ItemStack drink;
         final MobEffectInstance poison, regeneration;
+        final FixturePoisonHealth health;
+        MobEffectInstance authoredPoison;
         ItemStack result;
         int finishes;
         boolean interrupted;
@@ -50,6 +56,7 @@ public final class PlantDrinkProbe {
             this.item = item; drink = new ItemStack(item);
             owner = new FixtureOwner(p, level, System.getProperty("bc.pack_test.diagnostics.run_id"), System.getProperty("bc.pack_test.gameplay_world.nonce"));
             started = level.getServer().getTickCount(); previousSlot = p.getInventory().selected;
+            health = new FixturePoisonHealth(p.getHealth());
             var cap = p.getCapability(ModCapabilities.PLAYER_THIRST).orElseThrow(() -> new IllegalStateException("native Thirst capability absent"));
             thirst = cap.getThirst(); quenched = cap.getQuenched();
             poison = p.getEffect(MobEffects.POISON) == null ? null : new MobEffectInstance(p.getEffect(MobEffects.POISON));
@@ -83,7 +90,11 @@ public final class PlantDrinkProbe {
             select(p, slot);
             p.removeEffect(MobEffects.POISON); p.removeEffect(MobEffects.REGENERATION);
             cap.setThirst(kind.equals("full") ? 20 : 10); cap.setQuenched(0); cap.updateThirstData(p);
-            if (kind.equals("bogclear") || kind.equals("partial")) p.addEffect(new MobEffectInstance(MobEffects.POISON, 1200));
+            if (kind.equals("bogclear") || kind.equals("partial")) {
+                session.authoredPoison = new MobEffectInstance(MobEffects.POISON, 1200);
+                if (!p.addEffect(session.authoredPoison) || p.getEffect(MobEffects.POISON) != session.authoredPoison)
+                    throw new IllegalStateException("authored poison was not actually admitted; removal test unqualified");
+            }
             p.setItemInHand(InteractionHand.MAIN_HAND, session.drink);
             var outcome = p.gameMode.useItem(p, p.serverLevel(), p.getMainHandItem(), InteractionHand.MAIN_HAND);
             if (kind.equals("full")) {
@@ -113,6 +124,20 @@ public final class PlantDrinkProbe {
         } catch (RuntimeException failure) {
             completed = new Result(s, null, restore(s, failure));
         }
+    }
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void damage(LivingDamageEvent event) {
+        var s = active;
+        if (s == null || s.authoredPoison == null || event.getEntity() != s.actor) return;
+        s.health.damage(event.getAmount(), s.owns(s.actor) && s.actor.getEffect(MobEffects.POISON) == s.authoredPoison
+                && event.getSource().is(DamageTypes.MAGIC) && event.getSource().getDirectEntity() == null
+                && event.getSource().getEntity() == null);
+    }
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public static void heal(LivingHealEvent event) {
+        var s = active;
+        if (s != null && s.authoredPoison != null && event.getEntity() == s.actor && event.getAmount() > 0)
+            s.health.damage(0, false);
     }
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void finished(LivingEntityUseItemEvent.Finish event) {
@@ -160,6 +185,7 @@ public final class PlantDrinkProbe {
             row.put("finish_events", s.finishes); row.put("thirst", cap.getThirst()); row.put("quenched", cap.getQuenched());
             row.put("held_item", ForgeRegistries.ITEMS.getKey(p.getMainHandItem().getItem()).toString()); row.put("held_count", p.getMainHandItem().getCount());
             row.put("poison", p.hasEffect(MobEffects.POISON)); row.put("regeneration", p.hasEffect(MobEffects.REGENERATION));
+            row.put("authored_poison_admitted", s.authoredPoison != null);
             row.put("limitation", "Five manual native cases only; automatic fractional reserve, blackout, every catalogue entitlement and mana/blink require separate cases.");
             return Map.copyOf(row);
     }
@@ -188,6 +214,11 @@ public final class PlantDrinkProbe {
                 () -> {
                     var cap = p.getCapability(ModCapabilities.PLAYER_THIRST).resolve().orElseThrow();
                     cap.setThirst(s.thirst); cap.setQuenched(s.quenched); cap.updateThirstData(p);
+                },
+                () -> {
+                    boolean current = !p.hasDisconnected() && p.isAlive() && s.owns(p)
+                            && p.server.getPlayerList().getPlayer(p.getUUID()) == p;
+                    if (s.health.needsRestore(p.getHealth(), p.getMaxHealth(), current)) p.setHealth(s.health.baseline());
                 },
                 () -> { p.removeEffect(MobEffects.POISON); if (s.poison != null) p.addEffect(s.poison); },
                 () -> { p.removeEffect(MobEffects.REGENERATION); if (s.regeneration != null) p.addEffect(s.regeneration); },

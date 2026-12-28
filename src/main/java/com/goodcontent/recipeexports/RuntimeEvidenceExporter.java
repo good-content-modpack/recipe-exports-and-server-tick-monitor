@@ -21,7 +21,6 @@ import net.minecraft.world.entity.npc.VillagerData;
 import net.minecraft.world.entity.npc.VillagerProfession;
 import net.minecraft.world.entity.npc.VillagerTrades;
 import net.minecraft.world.entity.npc.VillagerType;
-import net.minecraft.world.entity.npc.WanderingTrader;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.level.biome.Biome;
@@ -40,11 +39,22 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
+import java.util.function.LongFunction;
+import java.util.function.Supplier;
 
 final class RuntimeEvidenceExporter {
     private static final int TRADE_SAMPLE_COUNT = 16;
+    private static final Set<String> REVIEWED_VANILLA_LISTINGS = Set.of(
+            "DyedArmorForEmeralds", "EmeraldForItems", "EmeraldsForVillagerTypeItem", "EnchantBookForEmeralds",
+            "EnchantedItemForEmeralds", "ItemsAndEmeraldsToItems", "ItemsForEmeralds",
+            "SuspiciousStewForEmerald", "TippedArrowForItemsAndEmeralds");
+    private static final Set<String> KNOWN_WORLD_DEPENDENT_LISTINGS = Set.of(
+            "net.minecraft.world.entity.npc.VillagerTrades$TreasureMapForEmeralds",
+            "com.goodcontent.timedexpeditions.trade.DimensionalFontMapListing");
 
     private RuntimeEvidenceExporter() {}
 
@@ -56,12 +66,11 @@ final class RuntimeEvidenceExporter {
         List<ResourceLocation> keys = new ArrayList<>(manager.getKeys(LootDataType.TABLE));
         keys.sort(Comparator.comparing(ResourceLocation::toString));
         for (ResourceLocation key : keys) {
-            try {
+            collectLootTable(key.toString(), () -> {
                 LootTable table = manager.getElement(new LootDataId<>(LootDataType.TABLE, key));
-                tables.add(key.toString(), LootDataType.TABLE.parser().toJsonTree(table));
-            } catch (Throwable error) {
-                issues.add(issue(key.toString(), error));
-            }
+                if (table == null) throw new IllegalStateException("unresolved loaded loot table");
+                return LootDataType.TABLE.parser().toJsonTree(table);
+            }, tables, issues);
         }
         out.addProperty("registered_table_count", keys.size());
         out.addProperty("table_count", tables.size());
@@ -74,6 +83,18 @@ final class RuntimeEvidenceExporter {
         return out;
     }
 
+    static void collectLootTable(String id, Supplier<JsonElement> serialize, JsonObject tables, JsonArray issues) {
+        try {
+            JsonElement payload = serialize.get();
+            if (payload == null || !payload.isJsonObject()) {
+                throw new IllegalStateException("loot table serialization did not return an object");
+            }
+            tables.add(id, payload);
+        } catch (RuntimeException | LinkageError error) {
+            issues.add(issue(id, error));
+        }
+    }
+
     static JsonObject trades(MinecraftServer server) {
         JsonObject out = new JsonObject();
         JsonArray villagers = new JsonArray();
@@ -82,27 +103,15 @@ final class RuntimeEvidenceExporter {
         JsonArray issues = new JsonArray();
         TradeCounters counters = new TradeCounters();
 
-        Villager entity = EntityType.VILLAGER.create(server.overworld());
-        if (entity == null) {
-            issues.add("could not construct villager sample entity");
-        } else {
-            VillagerTrades.TRADES.entrySet().stream()
-                    .sorted(Comparator.comparing(entry -> registryId(BuiltInRegistries.VILLAGER_PROFESSION, entry.getKey())))
-                    .forEach(entry -> exportProfession(entry.getKey(), entry.getValue(), entity, villagers, deferred, issues, counters));
-            entity.discard();
-        }
+        VillagerTrades.TRADES.entrySet().stream()
+                .sorted(Comparator.comparing(entry -> registryId(BuiltInRegistries.VILLAGER_PROFESSION, entry.getKey())))
+                .forEach(entry -> exportProfession(entry.getKey(), entry.getValue(), server, villagers, deferred, issues, counters));
 
-        WanderingTrader wanderingEntity = EntityType.WANDERING_TRADER.create(server.overworld());
-        if (wanderingEntity == null) {
-            issues.add("could not construct wandering trader sample entity");
-        } else {
-            VillagerTrades.WANDERING_TRADER_TRADES.int2ObjectEntrySet().stream()
-                    .sorted(Comparator.comparingInt(it -> it.getIntKey()))
-                    .forEach(entry -> exportListings(
-                            "minecraft:wandering_trader", "minecraft:wandering_trader", entry.getIntKey(),
-                            entry.getValue(), wanderingEntity, wanderer, deferred, issues, counters));
-            wanderingEntity.discard();
-        }
+        VillagerTrades.WANDERING_TRADER_TRADES.int2ObjectEntrySet().stream()
+                .sorted(Comparator.comparingInt(it -> it.getIntKey()))
+                .forEach(entry -> exportListings(
+                        "minecraft:wandering_trader", "minecraft:wandering_trader", entry.getIntKey(),
+                        entry.getValue(), null, wanderer, deferred, issues, counters));
 
         out.addProperty("sampling", "deterministic_16_seeds_per_listing");
         out.addProperty("evidence_mode", "deterministic_listing_sample");
@@ -112,7 +121,7 @@ final class RuntimeEvidenceExporter {
         out.addProperty("sample_attempt_count", counters.sampleAttempts);
         out.addProperty("null_offer_count", counters.nullOffers);
         out.addProperty("deferred_listing_count", deferred.size());
-        out.addProperty("limitation", "Representative offers are sampled from live local listing functions; world-dependent map listings are recorded but not executed because they may synchronously locate structures or generate chunks.");
+        out.addProperty("limitation", "Only reviewed local listing implementations are sampled. World-dependent and unclassified listings are reported as deferred, never executed; this is not complete trade coverage.");
         out.addProperty("villager_offer_count", villagers.size());
         out.addProperty("wandering_offer_count", wanderer.size());
         out.addProperty("error_count", issues.size());
@@ -126,21 +135,35 @@ final class RuntimeEvidenceExporter {
     private static void exportProfession(
             VillagerProfession profession,
             it.unimi.dsi.fastutil.ints.Int2ObjectMap<VillagerTrades.ItemListing[]> levels,
-            Villager entity,
+            MinecraftServer server,
             JsonArray output,
             JsonArray deferred,
             JsonArray issues,
             TradeCounters counters
     ) {
         String professionId = registryId(BuiltInRegistries.VILLAGER_PROFESSION, profession);
+        if (levels == null) {
+            issues.add("missing trade levels: " + professionId);
+            return;
+        }
         List<VillagerType> types = BuiltInRegistries.VILLAGER_TYPE.stream()
                 .sorted(Comparator.comparing(type -> registryId(BuiltInRegistries.VILLAGER_TYPE, type)))
                 .toList();
         levels.int2ObjectEntrySet().stream().sorted(Comparator.comparingInt(it -> it.getIntKey())).forEach(level -> {
             for (VillagerType type : types) {
                 String typeId = registryId(BuiltInRegistries.VILLAGER_TYPE, type);
-                entity.setVillagerData(new VillagerData(type, profession, level.getIntKey()));
-                exportListings(professionId, typeId, level.getIntKey(), level.getValue(), entity, output, deferred, issues, counters);
+                exportListings(professionId, typeId, level.getIntKey(), level.getValue(), seed -> {
+                    Villager merchant = EntityType.VILLAGER.create(server.overworld());
+                    if (merchant == null) throw new IllegalStateException("could not construct sample villager");
+                    try {
+                        merchant.getRandom().setSeed(seed);
+                        merchant.setVillagerData(new VillagerData(type, profession, level.getIntKey()));
+                        return merchant;
+                    } catch (RuntimeException | LinkageError error) {
+                        merchant.discard();
+                        throw error;
+                    }
+                }, output, deferred, issues, counters);
             }
         });
     }
@@ -150,48 +173,80 @@ final class RuntimeEvidenceExporter {
             String villagerType,
             int level,
             VillagerTrades.ItemListing[] listings,
-            Entity entity,
+            LongFunction<Entity> newVillager,
             JsonArray output,
             JsonArray deferred,
             JsonArray issues,
             TradeCounters counters
     ) {
-        for (int listingIndex = 0; listingIndex < listings.length; listingIndex++) {
+        String context = profession + "/" + villagerType + "/" + level;
+        visitListings(listings, context, issues, index -> {
             counters.listingContexts++;
-            VillagerTrades.ItemListing listing = listings[listingIndex];
-            if (isWorldDependentTradeListing(listing.getClass().getName())) {
-                deferred.add(deferredListing(profession, villagerType, level, listingIndex, listing));
-                continue;
+            VillagerTrades.ItemListing listing = listings[index];
+            Class<?> factory = listing.getClass();
+            if (requiresVillager(factory) && newVillager == null) {
+                deferred.add(deferredListing(profession, villagerType, level, index, factory, "requires_villager_context"));
+                return;
             }
             Map<String, JsonObject> distinct = new LinkedHashMap<>();
-            for (int sample = 0; sample < TRADE_SAMPLE_COUNT; sample++) {
+            String reason = sampleReviewedListing(factory, sample -> {
                 counters.sampleAttempts++;
                 try {
-                    long seed = tradeSeed(profession, villagerType, level, listingIndex, sample);
-                    MerchantOffer offer = listing.getOffer(entity, RandomSource.create(seed));
+                    long seed = tradeSeed(profession, villagerType, level, index, sample);
+                    MerchantOffer offer = sampleOffer(listing, newVillager, seed);
                     if (offer == null) {
                         counters.nullOffers++;
-                        continue;
+                        return true;
                     }
-                    JsonObject row = offerJson(profession, villagerType, level, listingIndex, listing, offer, sample);
+                    JsonObject row = offerJson(profession, villagerType, level, index, listing, offer, sample);
                     distinct.putIfAbsent(offer.createTag().toString(), row);
-                } catch (Exception error) {
-                    issues.add(issue(profession + "/" + villagerType + "/" + level + "/" + listingIndex, error));
-                    break;
+                    return true;
+                } catch (RuntimeException | LinkageError error) {
+                    issues.add(issue(context + "/" + index, error));
+                    return false;
                 }
-            }
+            });
+            if (reason != null) deferred.add(deferredListing(profession, villagerType, level, index, factory, reason));
             distinct.values().forEach(output::add);
+        });
+    }
+
+    static void visitListings(VillagerTrades.ItemListing[] listings, String context, JsonArray issues, IntConsumer visit) {
+        if (listings == null) {
+            issues.add("missing trade listing array: " + context);
+            return;
+        }
+        for (int index = 0; index < listings.length; index++) {
+            if (listings[index] == null) issues.add("missing trade listing: " + context + "/" + index);
+            else visit.accept(index);
         }
     }
 
-    static boolean isWorldDependentTradeListing(String className) {
-        String normalized = className.toLowerCase(Locale.ROOT);
-        return normalized.contains("map") && (
-                normalized.contains("listing")
-                        || normalized.contains("trade")
-                        || normalized.contains("offer")
-                        || normalized.contains("treasure")
-        );
+    private static MerchantOffer sampleOffer(VillagerTrades.ItemListing listing, LongFunction<Entity> newVillager, long seed) {
+        // Reviewed implementations other than the villager-type selector do not read
+        // the entity argument. Never share any mutable merchant between samples.
+        Entity merchant = requiresVillager(listing.getClass()) ? newVillager.apply(seed) : null;
+        try {
+            return listing.getOffer(merchant, RandomSource.create(seed));
+        } finally {
+            if (merchant != null) merchant.discard();
+        }
+    }
+
+    private static boolean requiresVillager(Class<?> factory) {
+        return factory.getNestHost() == VillagerTrades.class && factory.getSimpleName().equals("EmeraldsForVillagerTypeItem");
+    }
+
+    static String sampleReviewedListing(Class<?> factory, IntPredicate sample) {
+        if (factory == null) return "missing_listing";
+        if (KNOWN_WORLD_DEPENDENT_LISTINGS.contains(factory.getName())) return "world_dependent_map_generation";
+        // A subclass, lambda, or wrapper can perform arbitrary world actions.
+        // Restrict execution to reviewed exact members of vanilla's trade class.
+        if (factory.getNestHost() != VillagerTrades.class || !REVIEWED_VANILLA_LISTINGS.contains(factory.getSimpleName())) {
+            return "unclassified_listing_not_executed";
+        }
+        for (int i = 0; i < TRADE_SAMPLE_COUNT; i++) if (!sample.test(i)) break;
+        return null;
     }
 
     private static JsonObject deferredListing(
@@ -199,15 +254,16 @@ final class RuntimeEvidenceExporter {
             String villagerType,
             int level,
             int listingIndex,
-            VillagerTrades.ItemListing listing
+            Class<?> factory,
+            String reason
     ) {
         JsonObject row = new JsonObject();
         row.addProperty("profession", profession);
         row.addProperty("villager_type", villagerType);
         row.addProperty("level", level);
         row.addProperty("listing_index", listingIndex);
-        row.addProperty("listing_class", listing.getClass().getName());
-        row.addProperty("reason", "world_dependent_map_generation");
+        row.addProperty("listing_class", factory == null ? null : factory.getName());
+        row.addProperty("reason", reason);
         return row;
     }
 

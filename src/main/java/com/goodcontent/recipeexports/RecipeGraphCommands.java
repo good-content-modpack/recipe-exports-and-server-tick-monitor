@@ -56,10 +56,31 @@ public final class RecipeGraphCommands {
                     context.getSource().sendFailure(Component.literal("Recipe graph dump failed: " + result.message()));
                     return 0;
                 }))
+                .then(Commands.literal("level-roster")
+                        .then(Commands.argument("nonce", StringArgumentType.word()).executes(context -> {
+                            var source = context.getSource();
+                            var nonce = StringArgumentType.getString(context, "nonce");
+                            if (source.getEntity() != null || !nonce.matches("[a-f0-9]{32}")) {
+                                source.sendFailure(Component.literal("Level roster requires a console query with a canonical nonce"));
+                                return 0;
+                            }
+                            var levels = source.getServer().levelKeys().stream().map(key -> key.location().toString()).sorted().toList();
+                            if (levels.isEmpty() || levels.size() > 256) {
+                                source.sendFailure(Component.literal("Level roster size outside the diagnostic bound"));
+                                return 0;
+                            }
+                            source.sendSuccess(() -> Component.literal("BC_LEVEL_ROSTER " + nonce + " " + levels.size() + " " + String.join(" ", levels)), false);
+                            return levels.size();
+                        })))
                 .then(Commands.literal("edible").executes(context -> {
                     try {
                         var output = RecipeGraphExporter.dumpEdible(context.getSource().getServer());
-                        context.getSource().sendSuccess(() -> Component.literal("Edible registry -> " + output), true);
+                        if (output.errors() > 0) {
+                            context.getSource().sendFailure(Component.literal(
+                                    "Edible registry is incomplete (" + output.errors() + " item issues) -> " + output.path()));
+                            return 0;
+                        }
+                        context.getSource().sendSuccess(() -> Component.literal("Edible registry -> " + output.path()), true);
                         return 1;
                     } catch (Exception failure) {
                         context.getSource().sendFailure(Component.literal("Edible registry failed: " + failure));

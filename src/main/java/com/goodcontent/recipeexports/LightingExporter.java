@@ -18,9 +18,11 @@ import net.minecraftforge.fml.ModList;
 import net.minecraftforge.forgespi.language.IModFileInfo;
 import net.minecraftforge.registries.ForgeRegistries;
 
+import java.io.IOException;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -28,6 +30,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 final class LightingExporter {
@@ -116,6 +119,7 @@ final class LightingExporter {
 
         out.addProperty("automatic_block_item_count", automatic.size());
         out.addProperty("declared_item_count", declared.size());
+        out.addProperty("declared_precedence", "unresolved_client_resource_order");
         out.addProperty("rejected_declaration_count", rejected.size());
         out.addProperty("source_count", automatic.size() + declared.size());
         out.add("automatic_block_items", automatic);
@@ -148,40 +152,73 @@ final class LightingExporter {
     }
 
     private static void exportDeclaredItemLights(JsonArray accepted, JsonArray rejected, JsonArray issues) {
-        List<ResourceFile> resources = new ArrayList<>();
+        List<ModResources> mods = new ArrayList<>();
         for (IModFileInfo modFile : ModList.get().getModFiles()) {
-            Path root = modFile.getFile().getSecureJar().getRootPath();
-            Path assets = root.resolve("assets");
-            if (!Files.isDirectory(assets)) continue;
-            try (Stream<Path> paths = Files.walk(assets)) {
-                paths.filter(Files::isRegularFile)
-                        .filter(path -> portableDefinitionPath(assets, path) != null)
-                        .forEach(path -> resources.add(new ResourceFile(modFile.getFile().getFileName(), assets, path)));
-            } catch (Throwable error) {
-                issues.add(issue("portable_resource_scan", modFile.getFile().getFileName(), null, error));
+            mods.add(new ModResources(() -> modFile.getFile().getFileName(), () -> modFile.getFile().getSecureJar().getRootPath()));
+        }
+        readDeclarations(scanResources(mods, issues, Files::walk), accepted, rejected, issues,
+                LightingExporter::resolveItem, LightingExporter::resolveBlock);
+    }
+
+    static List<ResourceFile> scanResources(List<ModResources> mods, JsonArray issues, ResourceWalk walk) {
+        List<ResourceFile> resources = new ArrayList<>();
+        for (int i = 0; i < mods.size(); i++) {
+            ModResources mod = mods.get(i);
+            String source = "mod_file[" + i + "]";
+            try {
+                source = mod.source().get();
+                String file = source;
+                Path assets = mod.root().get().resolve("assets");
+                if (!Files.isDirectory(assets, LinkOption.NOFOLLOW_LINKS)) continue;
+                try (Stream<Path> namespaces = Files.list(assets)) {
+                    for (var remaining = namespaces.iterator(); remaining.hasNext();) {
+                        Path namespace = remaining.next();
+                        Path lighting = namespace.resolve("dynamiclights");
+                        Path items = lighting.resolve("item");
+                        if (!Files.isDirectory(namespace, LinkOption.NOFOLLOW_LINKS)
+                                || !Files.isDirectory(lighting, LinkOption.NOFOLLOW_LINKS)
+                                || !Files.isDirectory(items, LinkOption.NOFOLLOW_LINKS)) continue;
+                        try (Stream<Path> paths = walk.paths(items)) {
+                            paths.filter(path -> path.getFileName().toString().endsWith(".json") &&
+                                            Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                                    .forEach(path -> resources.add(new ResourceFile(file, assets, path)));
+                        }
+                    }
+                }
+            } catch (IOException | RuntimeException error) {
+                issues.add(issue("portable_resource_scan", source, null, error));
             }
         }
         resources.sort(Comparator.comparing(ResourceFile::definitionId).thenComparing(ResourceFile::source));
-        Map<String, JsonObject> firstAcceptedByItem = new LinkedHashMap<>();
+        return resources;
+    }
+
+    static void readDeclarations(List<ResourceFile> resources, JsonArray accepted, JsonArray rejected, JsonArray issues,
+                                 Function<ResourceLocation, ResolvedItem> itemLookup,
+                                 Function<ResourceLocation, ResolvedBlock> blockLookup) {
+        Map<String, Integer> definitions = new LinkedHashMap<>();
+        for (ResourceFile resource : resources) definitions.merge(resource.definitionId(), 1, Integer::sum);
+        Map<String, Integer> items = new LinkedHashMap<>();
         for (ResourceFile resource : resources) {
             try (Reader reader = Files.newBufferedReader(resource.path(), StandardCharsets.UTF_8)) {
                 JsonElement parsed = JsonParser.parseReader(reader);
                 if (!parsed.isJsonObject()) throw new IllegalArgumentException("root is not an object");
                 DefinitionResult result = classifyDefinition(
-                        resource.definitionId(), resource.source(), parsed.getAsJsonObject(),
-                        LightingExporter::resolveItem,
-                        LightingExporter::resolveBlock);
+                        resource.definitionId(), resource.source(), parsed.getAsJsonObject(), itemLookup, blockLookup);
                 if (result.accepted()) {
-                    String itemId = result.row().get("item").getAsString();
-                    JsonObject previous = firstAcceptedByItem.putIfAbsent(itemId, result.row());
-                    if (previous == null) accepted.add(result.row());
-                    else rejected.add(rejected(resource.definitionId(), resource.source(), "duplicate_item_definition", itemId));
+                    items.merge(result.row().get("item").getAsString(), 1, Integer::sum);
+                    accepted.add(result.row());
                 } else {
                     rejected.add(result.row());
                 }
-            } catch (Throwable error) {
+            } catch (IOException | RuntimeException error) {
                 issues.add(issue("portable_definition", resource.definitionId(), resource.source(), error));
             }
+        }
+        for (JsonElement value : accepted) {
+            JsonObject row = value.getAsJsonObject();
+            row.addProperty("definition_id_collision", definitions.get(row.get("definition").getAsString()) > 1);
+            row.addProperty("item_declarations_overlap", items.get(row.get("item").getAsString()) > 1);
         }
     }
 
@@ -195,7 +232,15 @@ final class LightingExporter {
         if (!json.has("item") || !json.has("luminance")) {
             return new DefinitionResult(false, rejected(definitionId, source, "unsupported_schema", null));
         }
-        ResourceLocation itemId = ResourceLocation.tryParse(json.get("item").getAsString());
+        JsonElement itemValue = json.get("item");
+        if (!itemValue.isJsonPrimitive() || !itemValue.getAsJsonPrimitive().isString()) {
+            return new DefinitionResult(false, rejected(definitionId, source, "invalid_item", null));
+        }
+        ResourceLocation itemId = ResourceLocation.tryParse(itemValue.getAsString());
+        JsonElement water = json.get("water_sensitive");
+        if (water != null && (!water.isJsonPrimitive() || !water.getAsJsonPrimitive().isBoolean())) {
+            return new DefinitionResult(false, rejected(definitionId, source, "invalid_water_sensitive", itemId == null ? null : itemId.toString()));
+        }
         ResolvedItem item = itemId == null ? null : itemLookup.apply(itemId);
         if (item == null || !item.exists()) {
             return new DefinitionResult(false, rejected(definitionId, source, "missing_item", itemId == null ? null : itemId.toString()));
@@ -205,13 +250,17 @@ final class LightingExporter {
         row.addProperty("definition", definitionId);
         row.addProperty("source", source);
         row.addProperty("item", itemId.toString());
-        row.addProperty("water_sensitive", json.has("water_sensitive") && json.get("water_sensitive").getAsBoolean());
+        row.addProperty("water_sensitive", water != null && water.getAsBoolean());
         JsonElement luminance = json.get("luminance");
         if (!luminance.isJsonPrimitive()) {
             return new DefinitionResult(false, rejected(definitionId, source, "invalid_luminance", itemId.toString()));
         }
         if (luminance.getAsJsonPrimitive().isNumber()) {
-            int level = luminance.getAsInt();
+            final int level;
+            try { level = luminance.getAsBigDecimal().intValueExact(); }
+            catch (NumberFormatException | ArithmeticException error) {
+                return new DefinitionResult(false, rejected(definitionId, source, "invalid_luminance", itemId.toString()));
+            }
             if (level < 0 || level > 15) return new DefinitionResult(false, rejected(definitionId, source, "invalid_luminance", itemId.toString()));
             row.addProperty("luminance_mode", "fixed");
             row.addProperty("light_level", level);
@@ -222,7 +271,9 @@ final class LightingExporter {
         }
         String reference = luminance.getAsString();
         ResolvedBlock block;
-        if (reference.equals("block") && item.blockId() != null) {
+        if (reference.equals("block")) {
+            if (item.blockId() == null)
+                return new DefinitionResult(false, rejected(definitionId, source, "block_luminance_requires_block_item", itemId.toString()));
             block = new ResolvedBlock(true, item.blockId(), item.defaultLightLevel());
             row.addProperty("luminance_mode", "item_block_default_state");
         } else {
@@ -254,14 +305,6 @@ final class LightingExporter {
         Block block = BuiltInRegistries.BLOCK.get(id);
         if (block == Blocks.AIR) return null;
         return new ResolvedBlock(true, id.toString(), block.defaultBlockState().getLightEmission());
-    }
-
-    private static String portableDefinitionPath(Path assets, Path path) {
-        String relative = assets.relativize(path).toString().replace('\\', '/');
-        int slash = relative.indexOf('/');
-        if (slash <= 0 || !relative.endsWith(".json")) return null;
-        String remainder = relative.substring(slash);
-        return remainder.startsWith(DYNAMIC_LIGHTS_PATH) ? relative : null;
     }
 
     private static JsonObject rejected(String definition, String source, String reason, String item) {
@@ -315,7 +358,14 @@ final class LightingExporter {
 
     record ResolvedBlock(boolean exists, String id, int defaultLightLevel) {}
 
-    private record ResourceFile(String source, Path assets, Path path) {
+    record ModResources(Supplier<String> source, Supplier<Path> root) {}
+
+    @FunctionalInterface
+    interface ResourceWalk {
+        Stream<Path> paths(Path root) throws IOException;
+    }
+
+    record ResourceFile(String source, Path assets, Path path) {
         String definitionId() {
             String relative = assets.relativize(path).toString().replace('\\', '/');
             int slash = relative.indexOf('/');

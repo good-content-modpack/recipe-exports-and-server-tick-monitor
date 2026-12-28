@@ -1,5 +1,6 @@
 package com.goodcontent.runtimetestsupport.diagnostics;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureProbeRequest;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Set;
@@ -32,12 +33,19 @@ public final class NonfiniteRotationMixinPlugin implements IMixinConfigPlugin {
     @Override public String getRefMapperConfig() { return null; }
     @Override public boolean shouldApplyMixin(String target, String mixin) {
         if (!enabled) return false;
+        if ("net.sombrius.thedeepvoid.procedures.IfPlayerFallsInVoidProcedure".equals(target)
+                && "com.goodcontent.runtimetestsupport.mixin.diagnostics.DeepVoidControlMixin".equals(mixin)) {
+            if (!Boolean.getBoolean("bc.pack_test.deepvoid") || !"debug".equals(System.getProperty("bc.pack_test.diagnostics.mode"))) return false;
+            var loading = FMLLoader.getLoadingModList();
+            return loading != null && loading.getMods().stream().anyMatch(mod ->
+                    "the_deep_void".equals(mod.getModId()) && "1.99.6".equals(mod.getVersion().toString()));
+        }
         if (gameplayMixin(target, mixin, System.getProperty("bc.pack_test.diagnostics.mode", ""),
                 Boolean.getBoolean("bc.pack_test.gameplay_client"))) return true;
         if (worldHooksMixin(target, mixin, System.getProperty("bc.pack_test.diagnostics.mode", ""),
                 Boolean.getBoolean("bc.pack_test.gameplay_world"))) {
             try {
-                java.util.UUID.fromString(System.getProperty("bc.pack_test.gameplay_world.nonce", ""));
+                if (!FixtureProbeRequest.canonicalNonce(System.getProperty("bc.pack_test.gameplay_world.nonce", ""))) return false;
                 for (String kind : List.of("client", "server", "runtime", "support"))
                     if (!System.getProperty("bc.pack_test.diagnostics." + kind + "_sha256", "").matches("[a-f0-9]{64}")) return false;
                 return true;
@@ -82,5 +90,11 @@ public final class NonfiniteRotationMixinPlugin implements IMixinConfigPlugin {
     @Override public void acceptTargets(Set<String> mine, Set<String> others) {}
     @Override public List<String> getMixins() { return null; }
     @Override public void preApply(String target, ClassNode node, String mixin, IMixinInfo info) {}
-    @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {}
+    private static volatile boolean deepVoidControlInstalled;
+    public static boolean deepVoidControlInstalled() { return deepVoidControlInstalled; }
+    @Override public void postApply(String target, ClassNode node, String mixin, IMixinInfo info) {
+        if ("net.sombrius.thedeepvoid.procedures.IfPlayerFallsInVoidProcedure".equals(target)
+                && "com.goodcontent.runtimetestsupport.mixin.diagnostics.DeepVoidControlMixin".equals(mixin))
+            deepVoidControlInstalled = true;
+    }
 }

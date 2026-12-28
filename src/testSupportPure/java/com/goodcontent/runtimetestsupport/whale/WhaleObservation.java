@@ -42,10 +42,10 @@ public final class WhaleObservation {
         public void validateFixture() throws IOException {
             for (Path current = fixture; current != null; current = current.getParent())
                 if (Files.isSymbolicLink(current)) throw new IOException("Symlink fixture ancestry");
-            if (!Files.isDirectory(fixture, LinkOption.NOFOLLOW_LINKS) || !fixture.toRealPath().equals(fixture)
+            if (fixture.getNameCount() < 4 || !Files.isDirectory(fixture, LinkOption.NOFOLLOW_LINKS)
+                    || !fixture.toRealPath().equals(fixture)
                     || !"runtime-diagnostics".equals(fixture.getFileName().toString())
-                    || fixture.getParent() == null || !"fixture".equals(fixture.getParent().getFileName().toString())
-                    || fixture.getParent().getParent() == null || fixture.getParent().getParent().getParent() == null
+                    || !"fixture".equals(fixture.getParent().getFileName().toString())
                     || !run.equals(fixture.getParent().getParent().getParent().getFileName().toString()))
                 throw new IOException("Missing or substituted fixture identity");
         }
@@ -76,6 +76,13 @@ public final class WhaleObservation {
     }
     public static boolean hash(String value) { return value != null && value.matches("[0-9a-f]{64}"); }
 
+    /** Cheap event filter only. A potential match must still validate the full binding. */
+    public static boolean candidateJoin(State state, String configuredTarget, String actualUuid) {
+        if (actualUuid == null) return false;
+        if (state == null) return actualUuid.equals(configuredTarget);
+        return !state.closed() && state.joined() == null && actualUuid.equals(state.binding().entityUuid());
+    }
+
     /** Tokens are opaque native object identities, compared by reference, never by equals. */
     public record Observation(Object level, Object entity, String playerUuid, String entityUuid,
                               String type, String dimension, boolean connected, boolean nativeClientLevel) {
@@ -86,23 +93,26 @@ public final class WhaleObservation {
         }
     }
     public record State(Binding binding, Observation joined, long joinTick, long firstTick,
-                        long startedNanos, boolean closed, String receipt) {
-        public static State idle(Binding binding) { return new State(binding, null, -1, -1, 0, false, null); }
-        public State disconnect() { return new State(binding, null, -1, -1, 0, true, null); }
+                        long startedNanos, long lastElapsedNanos, boolean closed, String receipt) {
+        public static State idle(Binding binding) { return new State(binding, null, -1, -1, 0, 0, false, null); }
+        public State disconnect() { return new State(binding, null, -1, -1, 0, 0, true, null); }
+        public State loggedOut(boolean observedConnection) {
+            return observedConnection && !closed ? disconnect() : this;
+        }
         public State join(Observation observation, long tick, long now) {
             if (closed || joined != null || tick < 0 || !observation.matches(binding)) return this;
-            return new State(binding, observation, tick, -1, now, false, null);
+            return new State(binding, observation, tick, -1, now, 0, false, null);
         }
         public State tick(Observation observation, long tick, long now) {
             if (closed || joined == null) return this;
             long elapsed = now - startedNanos;
-            if (elapsed < 0 || elapsed >= WINDOW_NANOS) return disconnect();
+            if (elapsed < lastElapsedNanos || elapsed >= WINDOW_NANOS) return disconnect();
             if (!observation.connected || !binding.playerUuid.equals(observation.playerUuid)
                     || observation.level != joined.level) return disconnect();
             if (!observation.matches(binding) || observation.entity != joined.entity) return disconnect();
             if (tick <= joinTick || tick <= firstTick) return this;
-            if (firstTick < 0) return new State(binding, joined, joinTick, tick, startedNanos, false, null);
-            return new State(binding, null, joinTick, firstTick, startedNanos, true,
+            if (firstTick < 0) return new State(binding, joined, joinTick, tick, startedNanos, elapsed, false, null);
+            return new State(binding, null, joinTick, firstTick, startedNanos, elapsed, true,
                 binding.receipt(joinTick, firstTick, tick));
         }
     }

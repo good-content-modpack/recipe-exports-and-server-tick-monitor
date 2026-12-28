@@ -1,6 +1,6 @@
 package com.goodcontent.recipeexports;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -26,6 +26,20 @@ class CombatArmorCanonTest {
         assertEquals(6.0, result.boss());
         assertEquals(1.0, result.trashEliteBoundary());
         assertEquals(4.0, result.eliteBossBoundary());
+    }
+
+    @Test void syntheticStepsReachButNeverExceedTheCap() {
+        var canon = CombatArmorCanon.representatives(List.of(sample("a", 16, 20), sample("b", 16, 20)));
+        assertEquals(16, canon.trash());
+        assertEquals(18, canon.elite());
+        assertEquals(20, canon.boss());
+        assertEquals(17, canon.trashEliteBoundary());
+        assertEquals(19, canon.eliteBossBoundary());
+        for (double tied : List.of(20.0, 24.0)) {
+            var error = assertThrows(IllegalArgumentException.class, () -> CombatArmorCanon.representatives(
+                    List.of(sample("a", tied, 20), sample("b", tied, 20), sample("c", tied, 20))));
+            assertTrue(error.getMessage().contains("strictly ordered armor tiers under cap 20.0"));
+        }
     }
 
     private static CombatArmorCanon.Sample sample(String id, double armor, double health) {

@@ -97,10 +97,10 @@ public final class VerifyWorldExitRequest {
 
     public static boolean requested(Binding binding) {
         try {
-            if (!safeBinding(binding)) return false;
             Path file = binding.requestFile();
-            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(file)
-                    || Files.size(file) > MAX_BYTES) return false;
+            // Empty polling does not resolve the fixture, save and mailbox ancestry.
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || !safeBinding(binding)
+                    || !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) > MAX_BYTES) return false;
             try (var input = Files.newInputStream(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
                 return validPayload(binding, input.readNBytes(MAX_BYTES + 1));
             }
@@ -132,8 +132,9 @@ public final class VerifyWorldExitRequest {
         private Gate(Binding binding, LoadedIdentity loaded) { this.binding = binding; this.loaded = loaded; }
         public Binding binding() { return binding; }
         public synchronized boolean started() { return started; }
+        public boolean matches(LoadedIdentity current) { return loaded.same(current); }
         public synchronized boolean claim(LoadedIdentity current, boolean emiReady) {
-            if (started || !emiReady || !loaded.same(current) || !requested(binding)) return false;
+            if (started || !emiReady || !matches(current) || !requested(binding)) return false;
             started = true; // BEFORE native clearLevel, whose progress screen may re-enter ClientTick.
             return true;
         }

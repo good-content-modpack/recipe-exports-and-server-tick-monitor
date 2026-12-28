@@ -1,6 +1,7 @@
 package com.goodcontent.runtimetestsupport;
 
 import com.goodcontent.runtimetestsupport.fixture.FixtureAsset;
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.goodcontent.runtimetestsupport.fixture.FixtureOwner;
 import com.wdiscute.starcatcher.bobentity.FishingBobEntity;
 import com.wdiscute.starcatcher.blocks.tacklebox.TackleBoxContainer;
@@ -19,6 +20,8 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ComposterBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.entity.player.PlayerEvent;
@@ -31,6 +34,7 @@ import top.theillusivec4.curios.api.CuriosApi;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /** Nonshipping, run-bound caller supplies the strict request envelope. No bridge registrations here. */
 @Mod.EventBusSubscriber(modid = "better_runtime_test_support")
@@ -89,12 +93,17 @@ public final class GameplaySpoilageProbe {
             require(stack.isEmpty() || (session.backpack != null && session.backpack.matches(stack)
                     && stack.is(backpack) && stack.getCount() == 1 && !stack.hasTag()), "refusing to extract or adopt foreign backpack");
         }
+        BlockPos compostPos = player.blockPosition().offset(5, 0, 5);
+        BlockPos waterPos = compostPos.east();
+        if (action.equals("spoilage")) for (var pos : java.util.List.of(compostPos, waterPos, waterPos.above()))
+            preflightCell(session.level, pos);
         if (player.containerMenu != player.inventoryMenu) player.closeContainer();
         require(player.getMainHandItem().isEmpty() || (session.held != null && session.held.matches(player.getMainHandItem())),
                 "refusing to replace held item modified while closing menu");
         session.menu = null;
         active = session;
         ItemStack rod = new ItemStack(rodItem);
+        ItemStack previousHand = player.getMainHandItem();
         player.setItemInHand(InteractionHand.MAIN_HAND, rod);
         var menu = new TackleBoxMenu(0, player.getInventory(), new TackleBoxContainer() {
             @Override public boolean stillValid(Player viewer) { return viewer == player; }
@@ -113,8 +122,14 @@ public final class GameplaySpoilageProbe {
         out.put("persisted_bait_count", 3); out.put("bait_slot", TackleBoxContainer.BAIT_SLOT);
         out.put("spoiled_meat_accepted", false);
         if (action.equals("spoilage")) {
-            exerciseCompost(player, produce, out);
-            exerciseBobber(player, rod, menu, out);
+            try {
+                exerciseCompost(player, compostPos, produce, out);
+                exerciseBobber(player, waterPos, rod, menu, out);
+            } catch (RuntimeException failure) {
+                throw FixtureCleanup.attemptAll(failure, () -> {
+                    if (player.getMainHandItem() == rod) player.setItemInHand(InteractionHand.MAIN_HAND, previousHand);
+                });
+            }
         } else {
             ItemStack previous = equipment.getStackInSlot(0);
             require(previous.isEmpty() || (session.backpack != null && session.backpack.matches(previous) && !previous.hasTag()),
@@ -163,29 +178,65 @@ public final class GameplaySpoilageProbe {
         if (active != null && active.level.getServer() == event.getServer()) active = null;
     }
 
-    private static void exerciseCompost(ServerPlayer player, Item produce, Map<String, Object> out) {
-        var level = player.serverLevel(); BlockPos pos = player.blockPosition().offset(5, 0, 5);
-        var original = level.getBlockState(pos);
-        require(level.getBlockEntity(pos) == null, "refusing to replace block entity");
-        try {
-            var state = Blocks.COMPOSTER.defaultBlockState(); level.setBlockAndUpdate(pos, state);
-            var stack = new ItemStack(produce, 2);
-            var filled = ComposterBlock.insertItem(null, state, level, stack, pos);
-            require(stack.getCount() == 1 && filled.getValue(ComposterBlock.LEVEL) == 1, "native compost insertion failed");
-            var ready = state.setValue(ComposterBlock.LEVEL, 8); level.setBlockAndUpdate(pos, ready);
-            var before = level.getEntitiesOfClass(ItemEntity.class, new AABB(pos).inflate(2)).stream().map(ItemEntity::getUUID).collect(java.util.stream.Collectors.toSet());
-            ComposterBlock.extractProduce(null, ready, level, pos);
-            require(level.getEntitiesOfClass(ItemEntity.class, new AABB(pos).inflate(2)).stream()
-                    .anyMatch(e -> !before.contains(e.getUUID()) && e.getItem().is(Items.BONE_MEAL)), "native fertilizer output missing");
-            out.put("compost_consumed", 1); out.put("compost_first_layer", 1); out.put("fertilizer", "minecraft:bone_meal");
-            out.put("ready_composter_origin", "authored_level_8_fixture_not_elapsed_maturation");
-        } finally { level.setBlockAndUpdate(pos, original); }
+    private static BlockState preflightCell(ServerLevel level, BlockPos pos) {
+        require(!level.isOutsideBuildHeight(pos) && level.getWorldBorder().isWithinBounds(pos) && level.hasChunkAt(pos),
+                "fixture position outside loaded build bounds " + pos);
+        var state = level.getBlockState(pos);
+        require(state.isAir() && level.getFluidState(pos).isEmpty() && level.getBlockEntity(pos) == null,
+                "refusing to replace foreign fixture cell " + pos);
+        return state;
+    }
+    private static void install(ServerLevel level, BlockPos pos, BlockState state) {
+        require(level.setBlockAndUpdate(pos, state) && level.getBlockState(pos) == state && level.getBlockEntity(pos) == null,
+                "exact fixture state not installed " + pos);
+    }
+    private static void restore(ServerLevel level, BlockPos pos, BlockState original, Predicate<BlockState> owned) {
+        require(level.hasChunkAt(pos), "fixture rollback chunk unloaded " + pos);
+        var current = level.getBlockState(pos);
+        if (current == original && level.getBlockEntity(pos) == null) return;
+        require(owned.test(current) && level.getBlockEntity(pos) == null, "foreign replacement preserved during rollback " + pos);
+        install(level, pos, original);
     }
 
-    private static void exerciseBobber(ServerPlayer player, ItemStack rod, TackleBoxMenu menu, Map<String, Object> out) {
-        var level = player.serverLevel(); BlockPos pos = player.blockPosition().offset(6, 0, 5);
-        var lower = level.getBlockState(pos); var upper = level.getBlockState(pos.above());
-        require(level.getBlockEntity(pos) == null && level.getBlockEntity(pos.above()) == null, "refusing to replace block entities");
+    private static void exerciseCompost(ServerPlayer player, BlockPos pos, Item produce, Map<String, Object> out) {
+        var level = player.serverLevel();
+        var original = preflightCell(level, pos);
+        RuntimeException primary = null;
+        ItemEntity[] ownedDrop = new ItemEntity[1];
+        try {
+            var state = Blocks.COMPOSTER.defaultBlockState(); install(level, pos, state);
+            var stack = new ItemStack(produce, 2);
+            var filled = ComposterBlock.insertItem(null, level.getBlockState(pos), level, stack, pos);
+            require(stack.getCount() == 1 && filled.getValue(ComposterBlock.LEVEL) == 1 && level.getBlockState(pos) == filled,
+                    "exact native compost insertion missing");
+            var ready = state.setValue(ComposterBlock.LEVEL, 8); install(level, pos, ready);
+            var before = level.getEntitiesOfClass(ItemEntity.class, new AABB(pos).inflate(2)).stream().map(ItemEntity::getUUID).collect(java.util.stream.Collectors.toSet());
+            BlockState extracted;
+            try {
+                extracted = ComposterBlock.extractProduce(null, level.getBlockState(pos), level, pos);
+            } finally {
+                var output = level.getEntitiesOfClass(ItemEntity.class, new AABB(pos.above()).inflate(0.4)).stream()
+                        .filter(e -> !before.contains(e.getUUID()) && e.getItem().is(Items.BONE_MEAL) && e.getItem().getCount() == 1)
+                        .toList();
+                if (output.size() == 1) ownedDrop[0] = output.get(0);
+            }
+            require(extracted == level.getBlockState(pos) && extracted == state, "native fertilizer extraction did not reset installed composter");
+            require(ownedDrop[0] != null, "exact native fertilizer output missing or ambiguous");
+            out.put("compost_consumed", 1); out.put("compost_first_layer", 1); out.put("fertilizer", "minecraft:bone_meal");
+            out.put("ready_composter_origin", "authored_level_8_fixture_not_elapsed_maturation");
+        } catch (RuntimeException failure) { primary = failure; throw failure; }
+        finally {
+            var cleanup = FixtureCleanup.attemptAll(primary,
+                    () -> { if (ownedDrop[0] != null) ownedDrop[0].discard(); },
+                    () -> restore(level, pos, original, b -> b.is(Blocks.COMPOSTER)));
+            if (primary == null && cleanup != null) throw cleanup;
+        }
+    }
+
+    private static void exerciseBobber(ServerPlayer player, BlockPos pos, ItemStack rod, TackleBoxMenu menu, Map<String, Object> out) {
+        var level = player.serverLevel();
+        var lower = preflightCell(level, pos); var upper = preflightCell(level, pos.above());
+        var water = Blocks.WATER.defaultBlockState();
         // Modifiers come from the held equipment, even for a directly constructed bobber.
         var emptyRod = new ItemStack(rod.getItem());
         player.setItemInHand(InteractionHand.MAIN_HAND, emptyRod);
@@ -195,13 +246,18 @@ public final class GameplaySpoilageProbe {
         } finally {
             player.setItemInHand(InteractionHand.MAIN_HAND, rod);
         }
-        var bob = new FishingBobEntity(level, player, rod, new BaseTackleSkin());
-        var bait = menu.getSlot(TackleBoxContainer.BAIT_SLOT);
+        FishingBobEntity loaded = null;
+        RuntimeException primary = null;
         try {
+            var bob = new FishingBobEntity(level, player, rod, new BaseTackleSkin());
+            loaded = bob;
+            var bait = menu.getSlot(TackleBoxContainer.BAIT_SLOT);
             require(bob.minTicksToFish < empty.minTicksToFish && bob.maxTicksToFish < empty.maxTicksToFish, "native lure benefit missing");
             out.put("bait_min_ticks", bob.minTicksToFish); out.put("bait_max_ticks", bob.maxTicksToFish);
             out.put("empty_min_ticks", empty.minTicksToFish); out.put("empty_max_ticks", empty.maxTicksToFish);
-            level.setBlockAndUpdate(pos, Blocks.WATER.defaultBlockState()); level.setBlockAndUpdate(pos.above(), Blocks.WATER.defaultBlockState());
+            install(level, pos, water); install(level, pos.above(), water);
+            for (var cell : java.util.List.of(pos, pos.above())) require(level.getBlockState(cell) == water
+                    && level.getFluidState(cell).is(Fluids.WATER) && level.getFluidState(cell).isSource(), "native water column missing at " + cell);
             bob.setPos(pos.getX() + .5, pos.getY() + 1.5, pos.getZ() + .5); bob.setDeltaMovement(Vec3.ZERO);
             bob.biteTick = 1; bob.ticksInFluid = 0;
             bob.tick(); require(bob.ticksInFluid == 0, "native fluid contact failed");
@@ -214,8 +270,12 @@ public final class GameplaySpoilageProbe {
             require(bait.getItem().is(item("starcatcher:worm")) && bait.getItem().getCount() == 2, "native consumption not exactly one");
             out.put("native_states", java.util.List.of("FLYING", "BOBBING", "BITING", "MISSED_BITE"));
             out.put("bait_before_timeout", 3); out.put("bait_after_timeout", 2); out.put("bobber_origin", "real_native_entity_public_tick_not_world_elapsed_fishing");
-        } finally {
-            bob.discard(); empty.discard(); level.setBlockAndUpdate(pos, lower); level.setBlockAndUpdate(pos.above(), upper);
+        } catch (RuntimeException failure) { primary = failure; throw failure; }
+        finally {
+            var sample = loaded;
+            var cleanup = FixtureCleanup.attemptAll(primary, () -> { if (sample != null) sample.discard(); }, empty::discard,
+                    () -> restore(level, pos.above(), upper, b -> b == water), () -> restore(level, pos, lower, b -> b == water));
+            if (primary == null && cleanup != null) throw cleanup;
         }
     }
     private static Item item(String id) {

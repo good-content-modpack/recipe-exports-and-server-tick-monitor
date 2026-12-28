@@ -1,5 +1,9 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureMutation;
+import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
+
 import com.bettercontent.betterairtightmachines.chemistry.AirtightUpgradeHolder;
 import com.bettercontent.betterchemlibhazards.api.event.ChemicalOutcomeEvent;
 import com.goodcontent.transmissionlosses.config.TransmissionLossConfig;
@@ -92,6 +96,9 @@ public final class SystemsInteractionWorldProbe {
         RPCDevice motorDevice, stickerDevice, sender, receiver;
         BlockEntity originalSticker;
         boolean finished;
+        final FixtureMutation mutation = new FixtureMutation();
+        Map<Integer, ItemStack> refunds = Map.of();
+        String failure = "";
         Session(ServerPlayer p, JsonObject in) {
             player=p; level=p.serverLevel(); binding=binding(in); startedTick=p.server.getTickCount();
             family=in.has("family")?in.get("family").getAsString():"all";
@@ -123,18 +130,38 @@ public final class SystemsInteractionWorldProbe {
         String action=in.get("action").getAsString(); need(ACTIONS.contains(action),"unknown systems action");
         if(action.equals("systems-start")) {
             need(session==null,"systems episode already exists; no silent replay/reset");
-            session=new Session(p,in);
-            start(session);
-            return report(session,false);
+            Session started=new Session(p,in);
+            session=started;
+            return execute(started,action,()->{start(started);return false;});
         }
-        Session s=session; need(s!=null && !s.finished,"no active systems episode");
+        Session s=session; need(s!=null,"no active systems episode");
         need(s.player==p && s.level==p.serverLevel() && s.binding.equals(binding(in)),"systems identity/candidate drift");
         int seq=in.get("sequence").getAsInt();need(seq>s.lastSequence,"systems action replay");s.lastSequence=seq;
-        need(++s.requests<=256 && p.server.getTickCount()-s.startedTick<=12_000
-                && System.nanoTime()-s.startedWall<=600_000_000_000L,"systems finite request/tick/wall budget exceeded");
+        if(!s.failure.isEmpty())return report(s,true);
+        need(!s.finished,"systems episode already finished");
+        return execute(s,action,()->{
+            need(++s.requests<=256 && p.server.getTickCount()-s.startedTick<=12_000
+                    && System.nanoTime()-s.startedWall<=600_000_000_000L,"systems finite request/tick/wall budget exceeded");
+            return step(s,p,in,action);
+        });
+    }
+
+    private static Map<String,Object> execute(Session s,String action,java.util.function.Supplier<Boolean> step) {
+        // Identity and sequence have already been admitted. Every action (including a
+        // multi-provider RPC + wireless action) gets only one native attempt.
+        try{return report(s,s.mutation.run(action,step));}
+        catch(RuntimeException failure){
+            s.phase("failed");s.finished=true;
+            FixtureCleanup.attemptAll(failure,()->restorePose(s));
+            s.failure=failure+" (suppressed: "+java.util.Arrays.toString(failure.getSuppressed())+")";
+            return report(s,true);
+        }
+    }
+
+    private static boolean step(Session s,ServerPlayer p,JsonObject in,String action) {
         switch(action) {
             case "systems-sealed-observe" -> {
-                phase(s,"sealed"); if(s.elapsed()<45)return report(s,false);
+                phase(s,"sealed"); if(s.elapsed()<45)return false;
                 record(s,"sealed_gas",sealed(s) && gasCount(s)==1 && s.gasEvents==0,
                         Map.of("airtight",sealed(s),"gas_count",gasCount(s),"release_events",s.gasEvents));
                 s.phase("sealed_observed");
@@ -161,12 +188,23 @@ public final class SystemsInteractionWorldProbe {
                         &&p.getInventory().getItem(s.refundSlot).getCount()==2;
                 // Inventory.add may choose an earlier EMPTY slot. Count exact native vector instead of guessing it.
                 int total=countPlayer(p,UPGRADE);
-                record(s,"seal_payment_noop",Boolean.TRUE.equals(s.cases.get("seal_payment_noop")) && !sealed(s) && total==2,
-                        Map.of("airtight",sealed(s),"upgrade_total",total,"preferred_refund_slot",refund));
+                boolean paymentVerified=Boolean.TRUE.equals(s.cases.get("seal_payment_noop")) && !sealed(s) && total==2;
+                if(paymentVerified){
+                    Map<Integer, ItemStack> slots=new LinkedHashMap<>();
+                    for(int i=0;i<p.getInventory().getContainerSize();i++){
+                        ItemStack stack=p.getInventory().getItem(i);
+                        if(stack.is(item(UPGRADE).getItem()))slots.put(i,stack.copy());
+                    }
+                    s.refunds=Map.copyOf(slots);
+                }
+                record(s,"seal_payment_noop",paymentVerified,
+                        Map.of("airtight",sealed(s),"upgrade_total",total,"preferred_refund_slot",refund,
+                                "accepted_refund_slot_counts",s.refunds.entrySet().stream().collect(java.util.stream.Collectors.toMap(
+                                        Map.Entry::getKey, e->e.getValue().getCount()))));
                 s.phase("blocked");
             }
             case "systems-blocked-observe" -> {
-                phase(s,"blocked");if(s.elapsed()<45)return report(s,false);
+                phase(s,"blocked");if(s.elapsed()<45)return false;
                 record(s,"blocked_gas",!sealed(s)&&gasCount(s)==1&&s.gasEvents==0,
                         Map.of("gas_count",gasCount(s),"release_events",s.gasEvents));s.phase("blocked_observed");
             }
@@ -177,7 +215,7 @@ public final class SystemsInteractionWorldProbe {
                 s.blockers.remove(q);s.phase("releasing");
             }
             case "systems-released-observe" -> {
-                phase(s,"releasing");if(s.gasEvents==0&&s.elapsed()<100)return report(s,false);
+                phase(s,"releasing");if(s.gasEvents==0&&s.elapsed()<100)return false;
                 record(s,"released_gas",gasCount(s)==0&&s.gasEvents==1&&s.releaseWitness!=null
                                 &&Boolean.TRUE.equals(s.releaseWitness.get("native_pollutant"))
                                 &&Boolean.TRUE.equals(s.releaseWitness.get("same_native_holder"))
@@ -195,7 +233,7 @@ public final class SystemsInteractionWorldProbe {
             }
             case "systems-kinetic32-observe" -> {
                 need(s.family("kinetics"),"kinetic action outside selected family");
-                phase(s,s.family.equals("all")?"rpc_complete":"kinetics_ready");if(!kineticReady(s,32,2)&&s.elapsed()<100)return report(s,false);
+                phase(s,s.family.equals("all")?"rpc_complete":"kinetics_ready");if(!kineticReady(s,32,2)&&s.elapsed()<100)return false;
                 kinetic(s,"kinetic32",32,2);s.phase("kinetic32_observed");
             }
             case "systems-speed64" -> {
@@ -204,7 +242,7 @@ public final class SystemsInteractionWorldProbe {
                 s.phase("speed64");
             }
             case "systems-kinetic64-observe" -> {
-                phase(s,"speed64");if(!kineticReady(s,64,2)&&s.elapsed()<100)return report(s,false);
+                phase(s,"speed64");if(!kineticReady(s,64,2)&&s.elapsed()<100)return false;
                 kinetic(s,"kinetic64",64,2);s.phase("kinetic64_observed");
             }
             case "systems-topology-remove" -> {
@@ -213,7 +251,7 @@ public final class SystemsInteractionWorldProbe {
                 near(p,end);need(p.gameMode.destroyBlock(end),"native Survival shaft break denied");retreat(s);s.phase("topology");
             }
             case "systems-topology-observe" -> {
-                phase(s,"topology");if(!kineticReady(s,64,1)&&s.elapsed()<100)return report(s,false);
+                phase(s,"topology");if(!kineticReady(s,64,1)&&s.elapsed()<100)return false;
                 kinetic(s,"topology_invalidation",64,1);s.phase("topology_observed");
             }
             case "systems-stale-negative" -> {
@@ -225,9 +263,10 @@ public final class SystemsInteractionWorldProbe {
                 boolean absent=!provider.getDevice(blockQuery(s.level,STICKER)).isPresent();
                 boolean returnedTrue=false;String denial="";
                 try{returnedTrue=Boolean.TRUE.equals(invoke(s.stickerDevice,"extend"));}
-                catch(RpcDenied expected){denial=expected.getMessage();}
+                catch(RuntimeException diagnostic){denial=diagnostic.toString();}
                 boolean stillAir=s.level.getBlockState(STICKER).isAir();
-                record(s,"stale_device_denial",absent&&!returnedTrue&&stillAir,
+                // A cached adapter is outside the discovery contract; its reply is diagnostic only.
+                record(s,"stale_device_denial",absent&&stillAir,
                         Map.of("fresh_query_absent",absent,"stale_rpc_returned_true",returnedTrue,"native_position_air",stillAir,
                                 "old_tile_removed",s.originalSticker.isRemoved(),"denial",denial));
                 retreat(s);s.phase("stale_observed");
@@ -244,14 +283,23 @@ public final class SystemsInteractionWorldProbe {
                 phase(s,switch(s.family){case "all" -> "stale_observed";case "seals" -> "released";
                     case "kinetics" -> "topology_observed";default -> "rpc_complete";});
                 // Retain fixture blocks/resources/evidence. Never rewrite original player inventory/NBT.
-                need(p.getInventory().getItem(s.workSlot).isEmpty(),"foreign hand at finish");
-                p.getInventory().selected=s.oldSelected;
-                p.teleportTo(s.level,s.origin.x,s.origin.y,s.origin.z,s.yaw,s.pitch);
+                ItemStack hand=p.getInventory().getItem(s.workSlot);
+                need(hand.isEmpty()||ItemStack.matches(hand,s.refunds.getOrDefault(s.workSlot,ItemStack.EMPTY)),"foreign hand at finish");
+                need(restorePose(s),"systems pose no longer eligible for restore");
                 s.phase("complete");s.finished=true;
             }
             default -> throw new IllegalStateException("unsupported systems action");
         }
-        return report(s,true);
+        return true;
+    }
+
+    private static boolean restorePose(Session s) {
+        var p=s.player;
+        if(p.serverLevel()!=s.level||p.server.getPlayerList().getPlayer(p.getUUID())!=p||p.connection==null||p.hasDisconnected()||!p.isAlive())return false;
+        p.getInventory().selected=s.oldSelected;
+        p.connection.send(new ClientboundSetCarriedItemPacket(s.oldSelected));
+        p.teleportTo(s.level,s.origin.x,s.origin.y,s.origin.z,s.yaw,s.pitch);
+        return true;
     }
 
     private static void requireReleaseOpening(Session s) {
@@ -547,7 +595,8 @@ public final class SystemsInteractionWorldProbe {
         out.put("selected_family",s.family);out.put("required_checks",s.required.stream().sorted().toList());
         out.put("acceptance_scope","selected family only; unselected null checks are NOT_PERFORMED, not passes; provider API is not native bus/UART/guest CPU; 32/64 loss is not overload");
         out.put("cached_adapter_scope","out-of-contract lifetime diagnostic without proven registered bus reachability; never product-bug or bus-invalidation proof");
-        out.put("passed",ready&&all);out.put("complete",s.finished&&all);out.put("checks",new LinkedHashMap<>(s.cases));
+        out.put("passed",ready&&all&&s.failure.isEmpty());out.put("complete",s.finished&&all&&s.failure.isEmpty());out.put("checks",new LinkedHashMap<>(s.cases));
+        if(!s.failure.isEmpty()){out.put("failure",s.failure);out.put("failed_action",String.valueOf(s.mutation.action()));}
         out.put("observations",List.copyOf(s.observations));out.put("candidate_binding",s.binding);
         out.put("server_tick",s.player.server.getTickCount());out.put("phase_elapsed_ticks",s.elapsed());
         out.put("positions",Map.of("basin",List.of(BASIN.getX(),BASIN.getY(),BASIN.getZ()),

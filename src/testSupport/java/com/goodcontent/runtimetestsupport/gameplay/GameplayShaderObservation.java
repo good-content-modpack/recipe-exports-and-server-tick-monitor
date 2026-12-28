@@ -1,13 +1,11 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureShaderFile;
 import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.api.v0.IrisApi;
 import net.minecraftforge.fml.ModList;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -23,13 +21,18 @@ public final class GameplayShaderObservation {
             if (required) throw new IllegalStateException("required pinned Oculus is not loaded");
             result.put("verdict", "UNAVAILABLE"); return result;
         }
+        String version = ModList.get().getModContainerById("oculus").map(mod -> mod.getModInfo().getVersion().toString()).orElse(null);
+        result.put("oculus_version", version == null ? "unknown" : version);
+        if (!FixtureShaderFile.admitsOculusVersion(version, required)) {
+            result.put("verdict", "UNAVAILABLE");
+            return result;
+        }
         var api = IrisApi.getInstance();
         boolean enabled = api.getConfig().areShadersEnabled();
         boolean inUse = api.isShaderPackInUse();
         boolean fallback = Iris.isFallback();
         boolean error = Iris.getStoredError().isPresent();
         String name = Iris.getCurrentPackName();
-        result.put("oculus_version", ModList.get().getModContainerById("oculus").orElseThrow().getModInfo().getVersion().toString());
         result.put("iris_version", Iris.getVersion()); result.put("api_minor_revision", api.getMinorApiRevision());
         result.put("enabled", enabled); result.put("in_use", inUse); result.put("fallback", fallback);
         result.put("native_pack_present", Iris.getCurrentPack().isPresent()); result.put("native_pack_name", name);
@@ -39,17 +42,19 @@ public final class GameplayShaderObservation {
             Path directory = Iris.getShaderpacksDirectory().toAbsolutePath().normalize();
             Path pack = directory.resolve(name).normalize();
             Path expected = net.minecraft.client.Minecraft.getInstance().gameDirectory.toPath().toAbsolutePath().normalize().resolve("shaderpacks");
-            for (Path path = pack; path != null; path = path.getParent())
-                if (Files.isSymbolicLink(path)) throw new IllegalStateException("symlink active shaderpack boundary");
-            if (!directory.equals(expected) || !pack.getParent().equals(directory) || !Files.isRegularFile(pack) || Files.size(pack) > 268_435_456L)
-                throw new IllegalStateException("active shaderpack ZIP is not the candidate's regular native pack");
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            try (var stream = Files.newInputStream(pack)) {
-                byte[] buffer = new byte[65536]; int count;
-                while ((count = stream.read(buffer)) != -1) digest.update(buffer, 0, count);
+            if (!directory.equals(expected) || !pack.getParent().equals(directory))
+                throw new IllegalStateException("active shaderpack is outside the candidate's native shader directory");
+            // Only the launch controller may supply this candidate digest, never
+            // the mutable capture request or the file being checked.
+            String pinned = System.getProperty("bc.pack_test.diagnostics.shaderpack_sha256", "");
+            String actual = FixtureShaderFile.observe(pack, pinned, required);
+            result.put("pack_sha256", actual);
+            result.put("pack_sha256_origin", "on-disk ZIP immediately before capture; loaded bytes not verified at shader load time");
+            result.put("matches_trusted_launch_digest", actual.equals(pinned));
+            if (actual.equals(pinned)) {
+                result.put("pack_version", "5.8.1");
+                result.put("version_origin", "trusted candidate digest and selected native filename; loaded program identity unproven");
             }
-            result.put("pack_sha256", HexFormat.of().formatHex(digest.digest()));
-            result.put("pack_version", "5.8.1"); result.put("version_origin", "exact candidate-selected filename; SHA-256 identifies actual loaded ZIP bytes");
         }
         if (required && (!enabled || !inUse || fallback || error || !Iris.getCurrentPack().isPresent()
                 || !EXPECTED_PACK.equals(name) || api.isRenderingShadowPass()))

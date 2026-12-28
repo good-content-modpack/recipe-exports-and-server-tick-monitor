@@ -53,7 +53,7 @@ final class RuntimeSnapshotWriter {
                 && !value.getAsString().isBlank();
     }
 
-    private static void writeAtomic(Path target, JsonObject value) throws IOException {
+    static void writeAtomic(Path target, JsonObject value) throws IOException {
         Path temporary = Files.createTempFile(target.getParent(), target.getFileName() + ".", ".tmp");
         try {
             try (var writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {

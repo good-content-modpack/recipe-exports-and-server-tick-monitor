@@ -1,6 +1,7 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
 import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureEmiPath;
 import com.goodcontent.runtimetestsupport.fixture.FixtureOwner;
 import com.goodcontent.runtimetestsupport.fixture.FixtureSlots;
 import net.minecraft.nbt.CompoundTag;
@@ -42,7 +43,7 @@ public final class EmiWorldProbe {
     private static boolean legacyMenu;
     private EmiWorldProbe() {}
     public static Map<String, Object> prepare(ServerPlayer p, String kind) {
-        if (!List.of("no-backpack", "equipped", "legacy-no-backpack", "legacy-equipped", "v2-no-backpack", "v2-equipped", "vanilla-no-backpack", "vanilla-equipped", "separate-backpack", "separate-upgraded", "restore").contains(kind)) throw new IllegalStateException("unknown EMI fixture path");
+        var scenario = kind.equals("restore") ? null : new FixtureEmiPath(kind);
         if (owner != null) requireOwner(p);
         if (kind.equals("restore") && owner == null) throw new IllegalStateException("no EMI fixture to restore");
         // Refuse pending menu work instead of moving or overriding cursor/crafting items.
@@ -52,8 +53,8 @@ public final class EmiWorldProbe {
         var curios = CuriosApi.getCuriosInventory(p).resolve().orElseThrow();
         var slots = curios.getStacksHandler("better_backpack").orElseThrow().getStacks();
         var ring = curios.getStacksHandler("ring").orElseThrow();
-        boolean equipped = kind.equals("equipped") || kind.endsWith("-equipped");
-        boolean separate = kind.startsWith("separate-");
+        boolean equipped = scenario != null && scenario.equipped();
+        boolean separate = scenario != null && scenario.separate();
         var bag = slots.getStackInSlot(0);
         if (!bag.isEmpty() && bag != equippedByFixture) throw new IllegalStateException("EMI fixture requires empty or owned backpack slot");
         var plan = kind.equals("restore") ? null : FixtureSlots.plan(equipped || separate, i -> isWorkSlot(p.getInventory().getItem(i)));
@@ -89,7 +90,6 @@ public final class EmiWorldProbe {
             select(p, work);
             if (!p.getMainHandItem().isEmpty()) throw new IllegalStateException("EMI reserved hotbar slot changed");
         }
-        for (int i : grants) if (!p.getInventory().getItem(i).isEmpty()) throw new IllegalStateException("EMI input slot changed");
         grantInputs(p, grants);
         if (equipped) {
             var equippedBag = new ItemStack(bagItem);
@@ -164,6 +164,9 @@ public final class EmiWorldProbe {
         return stack.isEmpty() || ownsInput(stack) || stack == heldByFixture;
     }
     private static void grantInputs(ServerPlayer p, List<Integer> grants) {
+        // A merge target can accept a partial Inventory.add. These dedicated slots
+        // must both be empty before either exact fixture-owned stack is placed.
+        for (int i : grants) if (!p.getInventory().getItem(i).isEmpty()) throw new IllegalStateException("EMI input slot changed");
         var logs = new ItemStack(Items.OAK_LOG, 16);
         var planks = new ItemStack(Items.OAK_PLANKS, 16);
         p.getInventory().setItem(grants.get(0), logs); inputs.add(logs);
@@ -241,14 +244,15 @@ public final class EmiWorldProbe {
 
     public static Map<String, Object> inputs(ServerPlayer p, boolean full) {
         requireOwner(p);
-        List<Integer> grants = new ArrayList<>(2);
         for (int i = 0; i < p.getInventory().getContainerSize(); i++) {
             var stack = p.getInventory().getItem(i);
             if ((stack.is(Items.OAK_LOG) || stack.is(Items.OAK_PLANKS)) && !ownsInput(stack))
                 throw new IllegalStateException("EMI input change cannot remove or mask foreign recipe materials");
-            if (full && i < 36 && grants.size() < 2 && (stack.isEmpty() || ownsInput(stack))) grants.add(i);
         }
-        if (full && grants.size() != 2) throw new IllegalStateException("declared native fixture inputs cannot be restored");
+        List<Integer> grants = full ? FixtureSlots.plan(false, i -> {
+            var stack = p.getInventory().getItem(i);
+            return stack.isEmpty() || ownsInput(stack);
+        }).grants() : List.of();
         clearInputs(p);
         if (full) grantInputs(p, grants);
         p.inventoryMenu.broadcastChanges(); p.containerMenu.broadcastChanges();
@@ -269,7 +273,7 @@ public final class EmiWorldProbe {
             if (slot.container instanceof CraftingContainer c) matrix = c;
             if (slot.container instanceof ResultContainer r) output = r;
         }
-        if (path.equals("separate-backpack")) {
+        if (!new FixtureEmiPath(path).expectsTransfer()) {
             if (matrix != null || output != null) throw new IllegalStateException("unupgraded separate native backpack acquired personal crafting");
             return Map.of("ready", true, "path", path, "native_transfer", "correctly_unsupported_no_crafting_upgrade", "menu_class", p.containerMenu.getClass().getName());
         }

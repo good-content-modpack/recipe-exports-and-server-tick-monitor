@@ -1,5 +1,6 @@
 package com.goodcontent.recipeexports.performance;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -35,6 +36,30 @@ class ApiOverrideDistantGenerationControlTest {
         assertNull(setting.api);
     }
 
+    @Test void foreignReplacementAfterPauseCannotBeOverwrittenOrCleared() {
+        final FakeSetting setting = new FakeSetting(true, null);
+        final var control = control(setting);
+        assertTrue(control.pause());
+        setting.api = true;
+        assertFalse(control.pause());
+        control.resume();
+        assertEquals(Boolean.TRUE, setting.api);
+        assertFalse(control.overrideActive());
+    }
+
+    @Test void failedClearCanBeRetriedWhileTheOwnedValueRemains() {
+        final FakeSetting setting = new FakeSetting(true, null);
+        final var control = control(setting);
+        assertTrue(control.pause());
+        setting.failClear = true;
+        control.resume();
+        assertTrue(control.overrideActive());
+        setting.failClear = false;
+        control.resume();
+        assertNull(setting.api);
+        assertFalse(control.overrideActive());
+    }
+
     private static ApiOverrideDistantGenerationControl control(final FakeSetting setting) {
         return new ApiOverrideDistantGenerationControl(setting, "test");
     }
@@ -52,6 +77,7 @@ class ApiOverrideDistantGenerationControlTest {
         @Override public Boolean apiValue() { return api; }
         @Override public boolean canBeOverridden() { return true; }
         @Override public boolean set(final boolean value) { api = value; return true; }
-        @Override public boolean clear() { api = null; return true; }
+        private boolean failClear;
+        @Override public boolean clear() { if (failClear) return false; api = null; return true; }
     }
 }

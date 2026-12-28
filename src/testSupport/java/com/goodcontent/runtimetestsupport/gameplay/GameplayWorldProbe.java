@@ -36,17 +36,19 @@ import net.minecraftforge.registries.ForgeRegistries;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.Block;
 import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.event.server.ServerAboutToStartEvent;
 import net.minecraft.world.level.storage.LevelResource;
 import com.goodcontent.runtimetestsupport.fixture.DisposableProbeWorld;
+import com.goodcontent.runtimetestsupport.fixture.FixtureProbeRequest;
+import com.goodcontent.runtimetestsupport.fixture.FixtureReceipt;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /** Bounded, nonce-bound authored world setup. It never changes world time or campaign history.
@@ -58,7 +60,14 @@ public final class GameplayWorldProbe {
     private static final String[] FEATURES = {"minecraft:patch_berry_bush", "fruitsdelight:blueberry_bush", "fruitsdelight:cranberry_bush", "ars_nouveau:patch_berry"};
     private record FieldFixture(ServerPlayer actor, ServerLevel level, String run, String nonce, BlockPos bush, Block expected) {}
     private static FieldFixture fieldFixture;
-    private static int sequence;
+    private static final Set<String> LOCAL_ACTIONS = Set.of(
+            "empty-hand", "lifecycle-start", "lifecycle-kill", "lifecycle-observe", "lifecycle-cancel-negative", "lifecycle-finish",
+            "emi-inputs-empty", "emi-inputs-full", "structure-loot-personal", "emi-prepare", "emi-verify-transfer",
+            "bees-setup", "bees-species-change", "bees-observe", "bees-dense", "bees-unload", "bees-return", "bees-range",
+            "plant-stock-page", "plant-stock-finish", "plant-drink-start", "plant-drink-observe", "structure-loot", "campfires",
+            "campfire-view", "field", "bush-harvest", "bush-regrow", "readiness-low", "readiness-high", "readiness-observe",
+            "chopping-log", "chopping-dt", "spoilage", "rod-no-backpack", "rod-equipped", "trader-funds0", "trader-funds9",
+            "trader-funds10", "trader-arm", "trader-observe", "trader-complete", "trader-resume", "core");
     private GameplayWorldProbe() {}
     private static DisposableProbeWorld disposable;
     private static net.minecraft.server.MinecraftServer owner;
@@ -73,7 +82,6 @@ public final class GameplayWorldProbe {
         disposable = DisposableProbeWorld.claim(server.getServerDirectory().toPath(), world,
                 System.getProperty("bc.pack_test.diagnostics.run_id", ""), nonce);
         owner = server;
-        sequence = 0;
     }
 
     @SubscribeEvent
@@ -94,25 +102,41 @@ public final class GameplayWorldProbe {
         Path request = root.resolve("gameplay-world.request");
         if (!Files.exists(request, LinkOption.NOFOLLOW_LINKS)) return;
         for (Path p = request; p != null; p = p.getParent()) if (Files.isSymbolicLink(p)) throw new IllegalStateException("symlink gameplay world request");
+        try {
+            handleRequest(player, root, request, run, nonce);
+        } catch (RuntimeException invalid) {
+            // Invalid/unclaimed input is not a native action and must not fault
+            // every subsequent player tick. Retain it separately without using
+            // untrusted sequence/label fields or granting a replay reservation.
+            if (!Files.isRegularFile(request, LinkOption.NOFOLLOW_LINKS)) throw invalid;
+            Files.move(request, root.resolve("gameplay-world-rejected-" + UUID.randomUUID() + ".json"));
+            org.slf4j.LoggerFactory.getLogger("runtime-fixture/gameplay-world").warn(
+                    "Rejected gameplay world request before native dispatch ({})", invalid.getClass().getSimpleName());
+        }
+    }
+    private static void handleRequest(ServerPlayer player, Path root, Path request, String run, String nonce) throws Exception {
         if (!Files.isRegularFile(request, LinkOption.NOFOLLOW_LINKS) || Files.size(request) > 4096) throw new IllegalStateException("invalid gameplay world request");
         JsonObject input = JsonParser.parseString(Files.readString(request)).getAsJsonObject();
         if (!player.getUUID().toString().equals(input.get("player").getAsString())) return;
-        int next = input.get("sequence").getAsInt();
-        String label = input.get("label").getAsString();
-        boolean lifecycleObservation = input.get("action").getAsString().equals("lifecycle-observe");
-        boolean returnAction = input.get("action").getAsString().equals("bees-return");
+        int next = Math.toIntExact(FixtureReceipt.integer(input, "sequence"));
+        String label = FixtureReceipt.text(input, "label");
+        String action = FixtureReceipt.text(input, "action");
+        boolean lifecycleObservation = action.equals("lifecycle-observe");
+        boolean returnAction = action.equals("bees-return");
         boolean colonyReturn = Math.abs(player.getX() - (CORE - 512)) < 2 && Math.abs(player.getZ() - CORE) < 2
                 && Math.abs(player.getY() - 316) < 4 && player.serverLevel().dimension().equals(Level.OVERWORLD)
                 && player.isAlive() && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL;
         if (!"bc.gameplay_world_request.v1".equals(input.get("schema").getAsString()) || !run.equals(input.get("run").getAsString())
                 || !nonce.equals(input.get("nonce").getAsString())
                 || !System.getProperty("bc.pack_test.diagnostics.client_sha256", "").equals(input.get("client_sha256").getAsString())
-                || !System.getProperty("bc.pack_test.diagnostics.server_sha256", "").equals(input.get("server_sha256").getAsString()) || next <= sequence || !label.matches("[A-Za-z0-9_.-]{1,80}")
+                || !System.getProperty("bc.pack_test.diagnostics.server_sha256", "").equals(input.get("server_sha256").getAsString()) || next <= 0 || !label.matches("[A-Za-z0-9_.-]{1,80}")
                 || (returnAction ? !colonyReturn : (!lifecycleObservation && (!player.serverLevel().dimension().equals(Level.OVERWORLD)
                 || !player.isAlive() || player.gameMode.getGameModeForPlayer() != GameType.SURVIVAL
                 || Math.abs(player.getX() - CORE) > 128 || Math.abs(player.getZ() - CORE) > 128 || Math.abs(player.getY() - 316) > 32))))
             throw new IllegalStateException("gameplay world request identity/scope/replay mismatch");
-        String action = input.get("action").getAsString();
+        FixtureProbeRequest.requireAction(action, LOCAL_ACTIONS, NativeDeviceBusWorldProbe.ACTIONS,
+                NativeKineticOverloadWorldProbe.ACTIONS, SystemsInteractionWorldProbe.ACTIONS, WorldHooksInteractionWorldProbe.ACTIONS);
+        validateArguments(action, input);
         // Native callbacks can write outside a block journal or persist copied stacks at autosave.
         // Never even begin these operations in a reusable world; a crash abandons the entire fixture.
         if (action.startsWith("plant-stock-") || action.startsWith("emi-") || action.startsWith("lifecycle-")
@@ -120,8 +144,6 @@ public final class GameplayWorldProbe {
             if (owner != player.server || disposable == null) throw new IllegalStateException("Requires a disposable gameplay world");
             disposable.requireOwned(player.server.getWorldPath(LevelResource.ROOT), run, nonce);
         }
-        String stem = "gameplay-world-" + next + "-" + label;
-        Files.move(request, root.resolve(stem + ".consumed")); sequence = next;
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("schema", "bc.gameplay_world_observation.v1"); result.put("run", run); result.put("nonce", nonce);
         Map<String, String> binding = new LinkedHashMap<>();
@@ -137,6 +159,44 @@ public final class GameplayWorldProbe {
         result.put("server_tick", player.server.getTickCount()); result.put("game_time", player.serverLevel().getGameTime()); result.put("day_time", player.serverLevel().getDayTime());
         result.put("native_day", player.serverLevel().isDay()); result.put("native_night", player.serverLevel().isNight());
         result.put("origin", "authored_fixture_using_public_native_apis");
+        FixtureProbeRequest.claim(request, "gameplay-world", run, nonce, next, label);
+        var terminal = root.resolve("gameplay-world-" + next + "-" + label + ".json");
+        var identity = new LinkedHashMap<>(result);
+        var gson = new GsonBuilder().setPrettyPrinting().create();
+        String output;
+        try {
+            dispatch(player, input, action, result);
+            player.containerMenu.broadcastChanges(); player.inventoryMenu.broadcastChanges();
+            output = gson.toJson(result);
+        } catch (Exception failure) {
+            identity.put("status", "failed"); identity.put("passed", false);
+            identity.put("error", failure.toString());
+            output = gson.toJson(identity);
+        }
+        FixtureProbeRequest.publish(terminal, output);
+    }
+
+    private static void validateArguments(String action, JsonObject input) {
+        switch (action) {
+            case "field", "campfire-view" -> {
+                long index = FixtureReceipt.integer(input, "index");
+                if (index < 0 || index >= (action.equals("field") ? FEATURES.length : PALETTE.length))
+                    throw new IllegalArgumentException("gameplay index out of range");
+                if (action.equals("campfire-view") && input.has("signal")) FixtureReceipt.flag(input, "signal");
+            }
+            case "emi-prepare" -> FixtureReceipt.text(input, "path");
+            case "emi-verify-transfer" -> FixtureReceipt.text(input, "recipe");
+            case "bees-setup" -> {
+                FixtureReceipt.text(input, "state");
+                if (input.has("species_id")) FixtureReceipt.text(input, "species_id");
+            }
+            case "bees-species-change" -> FixtureReceipt.text(input, "species_id");
+            case "plant-drink-start" -> FixtureReceipt.text(input, "case");
+            default -> { /* Native delegates retain their fixture-specific validation. */ }
+        }
+    }
+
+    private static void dispatch(ServerPlayer player, JsonObject input, String action, Map<String, Object> result) throws Exception {
         if (NativeDeviceBusWorldProbe.ACTIONS.contains(action)) result.put("native_probe", NativeDeviceBusWorldProbe.run(player,input));
         else if (NativeKineticOverloadWorldProbe.ACTIONS.contains(action)) result.put("native_probe", NativeKineticOverloadWorldProbe.run(player,input));
         else if (SystemsInteractionWorldProbe.ACTIONS.contains(action)) result.put("native_probe", SystemsInteractionWorldProbe.run(player,input));
@@ -175,10 +235,6 @@ public final class GameplayWorldProbe {
             case "core" -> player.teleportTo(player.serverLevel(), CORE + .5, 316, CORE + .5, 180, 0);
             default -> throw new IllegalStateException("unknown gameplay world action " + action);
         }
-        player.containerMenu.broadcastChanges(); player.inventoryMenu.broadcastChanges();
-        Path pending = root.resolve(stem + ".output-pending");
-        Files.writeString(pending, new GsonBuilder().setPrettyPrinting().create().toJson(result), StandardOpenOption.CREATE_NEW);
-        Files.move(pending, root.resolve(stem + ".json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
     private static void campfires(ServerPlayer player, Map<String, Object> result) {
         if (!ModList.get().isLoaded("adchimneys") || !ModList.get().isLoaded("weather2")) throw new IllegalStateException("actual AdvancedChimneys and Weather2 required");

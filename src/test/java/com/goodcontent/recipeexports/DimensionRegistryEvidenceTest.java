@@ -73,6 +73,18 @@ final class DimensionRegistryEvidenceTest {
         assertTrue(issues.toString().contains("unavailable"));
     }
 
+    @Test void unavailableRegistryKeepsLiveObservationWithoutSpeculatingAboutMembership() {
+        var result = new JsonObject();
+        var loaded = JsonParser.parseString("[\"example:home\",\"example:another_live_level\"]").getAsJsonArray();
+        result.add("loaded_dimensions", loaded);
+        DimensionRegistryEvidence.add(result, List.of(), 0, false, loaded, new JsonArray());
+        assertSame(loaded, result.get("loaded_dimensions"));
+        assertFalse(result.get("registered_dimensions_loaded").getAsBoolean());
+        for (String key : List.of("loaded_not_registered_dimensions", "dynamic_loaded_dimensions", "registered_not_loaded_dimensions")) {
+            assertTrue(result.getAsJsonArray(key).isEmpty(), key);
+        }
+    }
+
     @Test void duplicateRegisteredIdsFailCountIntegrity() {
         compare(List.of("example:home", "example:home"), 2, true, "[\"example:home\"]");
         assertFalse(flag("registered_dimension_count_matches_ids"));

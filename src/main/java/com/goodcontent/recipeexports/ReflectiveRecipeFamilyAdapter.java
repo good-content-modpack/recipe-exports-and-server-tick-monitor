@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.tags.TagKey;
@@ -77,7 +78,8 @@ final class ReflectiveRecipeFamilyAdapter {
                 || classOrSuperclassNamed(recipe.getClass(),
                         "vectorwing.farmersdelight.common.crafting.CuttingBoardRecipe")
                 || classOrSuperclassNamed(recipe.getClass(),
-                        "com.chefmooon.ubesdelight.common.crafting.BakingMatRecipe");
+                        "com.chefmooon.ubesdelight.common.crafting.BakingMatRecipe")
+                || ownsHandledAccessors(recipe.getClass().getName());
         if (!exactFamily) {
             List<Method> methods = publicMethods(recipe.getClass());
             methods.sort(Comparator.comparing(Method::toGenericString));
@@ -94,8 +96,9 @@ final class ReflectiveRecipeFamilyAdapter {
                     } else if (direction != Direction.UNKNOWN) {
                         collector.collect(value, direction, method.getName() + "()", 0);
                     }
-                } catch (Throwable error) {
+                } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
                     diagnose(recipe.getClass(), method.getName(), error);
+                    collector.incomplete(method.getName() + "()");
                 }
             }
             collector.publicFields(recipe);
@@ -111,8 +114,19 @@ final class ReflectiveRecipeFamilyAdapter {
         return false;
     }
 
-    static void addChance(JsonObject edge, double chance) {
+    static boolean ownsHandledAccessors(String className) {
+        return switch (className) {
+            case "io.redspace.ironsspellbooks.recipe_types.alchemist_cauldron.BrewAlchemistCauldronRecipe",
+                 "com.Polarice3.Goety.common.crafting.BrewingRecipe",
+                 "com.Polarice3.Goety.common.crafting.SoulAbsorberRecipes" -> true;
+            default -> false;
+        };
+    }
+
+    static boolean addChance(JsonObject edge, double chance) {
+        if (!Double.isFinite(chance) || chance < 0.0 || chance > 1.0) return false;
         if (chance < 1.0) edge.addProperty("chance", chance);
+        return true;
     }
 
     /**
@@ -126,20 +140,40 @@ final class ReflectiveRecipeFamilyAdapter {
         return new ArrayList<>(PUBLIC_METHODS.get(type));
     }
 
+    record Accessor(boolean read, Object value) {}
+    private static final Accessor UNREAD = new Accessor(false, null);
+
     static Object invokeNoArg(Object root, String name) {
-        if (root == null) return null;
+        return readAccessor(root, name).value();
+    }
+
+    static Accessor readAccessor(Object root, String name) {
+        if (root == null) return UNREAD;
         for (Class<?> cursor = root.getClass(); cursor != null && cursor != Object.class; cursor = cursor.getSuperclass()) {
             try {
-                Method method = cursor.getDeclaredMethod(name);
-                method.trySetAccessible();
-                return method.invoke(root);
-            } catch (NoSuchMethodException | LinkageError | SecurityException ignored) {
-                // Continue through the hierarchy without resolving unrelated optional signatures.
-            } catch (Throwable ignored) {
-                return null;
+                return invokeAccessor(root, cursor.getDeclaredMethod(name));
+            } catch (NoSuchMethodException ignored) {
+                // Continue through the hierarchy without enumerating optional signatures.
+            } catch (LinkageError | SecurityException unavailable) {
+                return UNREAD;
             }
         }
-        return null;
+        try {
+            Method inherited = root.getClass().getMethod(name);
+            return inherited.isDefault() ? invokeAccessor(root, inherited) : UNREAD;
+        } catch (NoSuchMethodException | LinkageError | SecurityException unavailable) {
+            return UNREAD;
+        }
+    }
+
+    private static Accessor invokeAccessor(Object root, Method method) {
+        if (Modifier.isStatic(method.getModifiers())) return UNREAD;
+        try {
+            method.trySetAccessible();
+            return new Accessor(true, method.invoke(root));
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
+            return UNREAD;
+        }
     }
 
     static <T> List<T> safeMembers(Supplier<T[]> source) {
@@ -345,7 +379,7 @@ final class ReflectiveRecipeFamilyAdapter {
         }
     }
 
-    private static final class Collector {
+    static final class Collector {
         private final JsonArray inputGroups = new JsonArray();
         private final JsonArray inputs = new JsonArray();
         private final JsonArray outputGroups = new JsonArray();
@@ -412,7 +446,8 @@ final class ReflectiveRecipeFamilyAdapter {
             if (knownOperation != null) operation(knownOperation, className);
             if (classOrSuperclassNamed(recipe.getClass(),
                     "com.simibubi.create.content.processing.recipe.ProcessingRecipe")) {
-                createProcessingRecipe(recipe);
+                describeCreateProcessing(recipe, classOrSuperclassNamed(recipe.getClass(),
+                        "com.simibubi.create.content.kinetics.fan.processing.SplashingRecipe"));
                 if (className.equals("org.valkyrienskies.clockwork.content.logistics.gas.crafter.GasCraftingRecipe")) {
                     clockworkGasCrafting(recipe);
                 }
@@ -508,8 +543,6 @@ final class ReflectiveRecipeFamilyAdapter {
                 arsSpellWrite(recipe);
             } else if (className.equals("com.hollingsworth.arsnouveau.api.recipe.SummonRitualRecipe")) {
                 arsSummonRitual(recipe);
-            } else if (className.equals("com.simibubi.create.content.kinetics.fan.processing.SplashingRecipe")) {
-                createSplashing(recipe);
             } else if (className.equals("net.mehvahdjukaar.jeed.recipes.EffectProviderRecipe")) {
                 jeedEffectProvider(recipe);
             } else if (className.equals("net.mehvahdjukaar.jeed.recipes.PotionProviderRecipe")) {
@@ -537,7 +570,7 @@ final class ReflectiveRecipeFamilyAdapter {
             }
         }
 
-        private void rollableToolRecipe(Object recipe, String operationName, String family, String stackAccessor, String chanceAccessor) {
+        void rollableToolRecipe(Object recipe, String operationName, String family, String stackAccessor, String chanceAccessor) {
             authoritativeOutputs = true;
             operation(operationName, family);
             Object value = invokeNoArg(recipe, "getRollableResults");
@@ -549,14 +582,17 @@ final class ReflectiveRecipeFamilyAdapter {
                     Object chanceValue = invokeNoArg(result, chanceAccessor);
                     if (stackValue instanceof ItemStack stack && !stack.isEmpty() && chanceValue instanceof Number chance) {
                         JsonObject edge = itemEdge(stack, source);
-                        addChance(edge, chance.doubleValue());
+                        if (!addChance(edge, chance.doubleValue())) {
+                            incomplete(source + "." + chanceAccessor + "(): invalid probability");
+                            continue;
+                        }
                         addEdge(Direction.OUTPUT, edge);
                         addOutputGroup(edge, source);
                         evidence("edge", source);
                     } else incomplete(source);
                 }
             } else incomplete("getRollableResults()");
-            collectAccessor(recipe, "getTool", Direction.CATALYST);
+            if (!collectAccessor(recipe, "getTool", Direction.CATALYST)) incomplete("getTool(): required tool unavailable");
         }
 
         private void kaleidoscopeChopping(Object recipe) {
@@ -580,6 +616,11 @@ final class ReflectiveRecipeFamilyAdapter {
             collectNumberAccessor(recipe, "getCutCount", "cut_count");
         }
 
+        void describeCreateProcessing(Object recipe, boolean splashing) {
+            createProcessingRecipe(recipe);
+            if (splashing) createSplashing(recipe);
+        }
+
         private void createProcessingRecipe(Object recipe) {
             authoritativeOutputs = true;
             operation("processing_recipe", "ProcessingRecipe");
@@ -587,19 +628,22 @@ final class ReflectiveRecipeFamilyAdapter {
             if (resultValue instanceof Collection<?> results) {
                 int index = 0;
                 for (Object result : results) {
+                    String source = "getRollableResults()[" + index++ + "]";
                     Object stackValue = invokeNoArg(result, "getStack");
                     Object chanceValue = invokeNoArg(result, "getChance");
                     if (stackValue instanceof ItemStack stack && !stack.isEmpty()
                             && chanceValue instanceof Number chance) {
-                        JsonObject edge = itemEdge(stack, "getRollableResults()[" + index + "].getStack()");
-                        addChance(edge, chance.doubleValue());
+                        JsonObject edge = itemEdge(stack, source + ".getStack()");
+                        if (!addChance(edge, chance.doubleValue())) {
+                            incomplete(source + ".getChance(): invalid probability");
+                            continue;
+                        }
                         addEdge(Direction.OUTPUT, edge);
-                        addOutputGroup(edge, "getRollableResults()[" + index + "]");
-                        evidence("edge", "getRollableResults()[" + index + "]");
+                        addOutputGroup(edge, source);
+                        evidence("edge", source);
                     } else {
-                        incomplete("getRollableResults()[" + index + "]");
+                        incomplete(source);
                     }
-                    index++;
                 }
             } else {
                 incomplete("getRollableResults()");
@@ -879,7 +923,7 @@ final class ReflectiveRecipeFamilyAdapter {
             effect.add("linked_recipes", exactLinks);
         }
 
-        private void malumSpiritRepair(Object recipe) {
+        void malumSpiritRepair(Object recipe) {
             Object eligibleValue = readDeclaredField(recipe, "inputs");
             JsonArray eligibleIds = new JsonArray();
             if (eligibleValue instanceof Collection<?> eligible) {
@@ -994,16 +1038,22 @@ final class ReflectiveRecipeFamilyAdapter {
             effect.addProperty("output_source", "mutable_living_armor_input");
         }
 
-        private void goetyBrewing(Object recipe) {
+        void goetyBrewing(Object recipe) {
             Object input = invokeNoArg(recipe, "getInput");
             if (input instanceof Ingredient ingredient) collect(ingredient, Direction.INPUT, "getInput()", 0);
             else incomplete("getInput()");
             Object mobEffect = invokeNoArg(recipe, "getOutput");
             ResourceLocation effectId = mobEffect instanceof MobEffect effect ? BuiltInRegistries.MOB_EFFECT.getKey(effect) : null;
-            Object entityType = invokeNoArg(recipe, "getEntityType");
-            Object entityTag = invokeNoArg(recipe, "getEntityTypeTag");
-            ResourceLocation entityId = entityType instanceof EntityType<?> type ? BuiltInRegistries.ENTITY_TYPE.getKey(type) : null;
-            ResourceLocation entityTagId = tagLocation(entityTag);
+            Accessor entityType = readAccessor(recipe, "getEntityType");
+            Accessor entityTag = readAccessor(recipe, "getEntityTypeTag");
+            ResourceLocation entityId = entityType.value() instanceof EntityType<?> type
+                    ? BuiltInRegistries.ENTITY_TYPE.getResourceKey(type).map(ResourceKey::location).orElse(null) : null;
+            ResourceLocation entityTagId = entityTag.value() instanceof TagKey<?> tag && tag.isFor(Registries.ENTITY_TYPE)
+                    ? tag.location() : null;
+            boolean typeKnown = entityType.read() && (entityType.value() == null || entityId != null);
+            boolean tagKnown = entityTag.read() && (entityTag.value() == null || entityTagId != null);
+            if (!typeKnown) incomplete("getEntityType(): selector unavailable");
+            if (!tagKnown) incomplete("getEntityTypeTag(): selector unavailable");
             Object soulCost = invokeNoArg(recipe, "getSoulCost");
             Object capacity = invokeNoArg(recipe, "getCapacityExtra");
             Object duration = invokeNoArg(recipe, "getDuration");
@@ -1013,7 +1063,7 @@ final class ReflectiveRecipeFamilyAdapter {
             if (effectId != null) effect.addProperty("mob_effect_id", effectId.toString());
             if (entityId != null) effect.addProperty("entity_type_id", entityId.toString());
             if (entityTagId != null) effect.addProperty("entity_type_tag", entityTagId.toString());
-            if (entityId == null && entityTagId == null) effect.addProperty("entity_selector", "unrestricted");
+            if (typeKnown && tagKnown && entityId == null && entityTagId == null) effect.addProperty("entity_selector", "unrestricted");
             addNumber(effect, "duration_ticks", duration);
             addNumber(effect, "capacity_extra", capacity);
             if (soulCost instanceof Number number) requirement("soul_cost", number, "getSoulCost()");
@@ -1203,10 +1253,15 @@ final class ReflectiveRecipeFamilyAdapter {
             effect.addProperty("output_source", "mutable_tinker_tool_input");
         }
 
-        private void tconstructMeltingFuel(Object recipe) {
+        void tconstructMeltingFuel(Object recipe) {
             Object input = invokeNoArg(recipe, "getInput");
+            boolean nativeSolid = isMantleEmptyFluidIngredient(input);
             int fluidCount = collectFluidStacks(invokeNoArg(recipe, "getInputs"), Direction.INPUT, "getInputs()");
-            JsonElement definition = serializeOptional(input);
+            JsonElement definition = nativeSolid ? null : serializeOptional(input);
+            boolean typedSelector = isFuelSelector(definition, 0);
+            if (!nativeSolid && !typedSelector && fluidCount == 0) {
+                incomplete("getInput()+getInputs(): fluid selector unavailable");
+            }
             Object duration = invokeNoArg(recipe, "getDuration");
             Object temperature = invokeNoArg(recipe, "getTemperature");
             Object rate = invokeNoArg(recipe, "getRate");
@@ -1214,13 +1269,38 @@ final class ReflectiveRecipeFamilyAdapter {
                 incomplete("getInput()+getDuration()+getTemperature()+getRate()");
             }
             JsonObject effect = effect("define_smeltery_fuel_profile", "MeltingFuel display API");
-            if (definition != null) effect.add("fluid_ingredient", definition);
-            else effect.addProperty("fluid_selector", "none");
+            if (typedSelector) effect.add("fluid_ingredient", definition);
+            else effect.addProperty("fluid_selector", nativeSolid ? "none" : fluidCount > 0 ? "display_stacks" : "unavailable");
             effect.addProperty("display_fluid_count", fluidCount);
             addNumber(effect, "duration_ticks", duration);
             addNumber(effect, "temperature", temperature);
             addNumber(effect, "consumption_rate", rate);
             requirement("consumer_machine", "tconstruct:smeltery", "MeltingFuel");
+        }
+
+        private static boolean isMantleEmptyFluidIngredient(Object input) {
+            for (Class<?> type = input == null ? null : input.getClass(); type != null; type = type.getSuperclass()) {
+                if (!type.getName().equals("slimeknights.mantle.recipe.ingredient.FluidIngredient")) continue;
+                try { return type.getField("EMPTY").get(null) == input; }
+                catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) { return false; }
+            }
+            return false;
+        }
+
+        private static boolean isFuelSelector(JsonElement definition, int depth) {
+            if (definition == null || depth > MAX_DEPTH) return false;
+            if (definition.isJsonArray()) {
+                JsonArray choices = definition.getAsJsonArray();
+                if (choices.isEmpty()) return false;
+                for (JsonElement choice : choices) if (!isFuelSelector(choice, depth + 1)) return false;
+                return true;
+            }
+            if (!definition.isJsonObject()) return false;
+            JsonObject json = definition.getAsJsonObject();
+            if (json.has("fluid") == json.has("tag")) return false;
+            JsonElement selector = json.has("fluid") ? json.get("fluid") : json.get("tag");
+            return selector.isJsonPrimitive() && selector.getAsJsonPrimitive().isString()
+                    && ResourceLocation.tryParse(selector.getAsString()) != null;
         }
 
         private void tconstructPotionTip(Object recipe, String className) {
@@ -1831,12 +1911,17 @@ final class ReflectiveRecipeFamilyAdapter {
             return false;
         }
 
-        private void collectAccessor(Object root, String name, Direction direction) {
+        private boolean collectAccessor(Object root, String name, Direction direction) {
+            Object value = invokeNoArg(root, name);
+            if (value == null) return false;
             try {
-                Method method = root.getClass().getMethod(name);
-                collect(method.invoke(root), direction, name + "()", 0);
-            } catch (Throwable ignored) {
-                // The exact pinned accessor is optional evidence.
+                if (direction == Direction.CATALYST) {
+                    return value instanceof Ingredient selector && !selector.isEmpty() && ingredient(selector, direction, name + "()", 1);
+                }
+                collect(value, direction, name + "()", 0);
+                return true;
+            } catch (RuntimeException | LinkageError unavailable) {
+                return false;
             }
         }
 
@@ -1855,6 +1940,7 @@ final class ReflectiveRecipeFamilyAdapter {
         }
 
         private Object readDeclaredField(Object root, String name) {
+            if (root == null) return null;
             for (Class<?> cursor = root.getClass(); cursor != null && cursor != Object.class; cursor = cursor.getSuperclass()) {
                 try {
                     Field field = cursor.getDeclaredField(name);
@@ -1972,13 +2058,13 @@ final class ReflectiveRecipeFamilyAdapter {
             ingredient(ingredient, direction, path, 1);
         }
 
-        private void ingredient(Ingredient ingredient, Direction direction, String path, int count) {
-            if (direction == Direction.UNKNOWN || direction == Direction.OUTPUT) return;
+        private boolean ingredient(Ingredient ingredient, Direction direction, String path, int count) {
+            if (direction == Direction.UNKNOWN || direction == Direction.OUTPUT) return false;
             JsonElement definition;
             try {
                 definition = ingredient.toJson();
             } catch (Throwable ignored) {
-                return;
+                return false;
             }
             JsonObject group = new JsonObject();
             group.addProperty("slot", inputGroups.size());
@@ -1987,24 +2073,31 @@ final class ReflectiveRecipeFamilyAdapter {
             JsonArray alternatives = new JsonArray();
             String tagId = RecipeGraphExporter.ingredientTag(definition);
             if (tagId != null) {
-                JsonObject edge = edge("tag", tagId, Math.max(count, RecipeGraphExporter.ingredientCount(definition, ingredient)), path);
-                addEdge(direction, edge);
-                group.addProperty("membership", "generated/runtime-dumps/tags.json#item_tags/" + tagId);
+                try {
+                    JsonObject edge = edge("tag", tagId, Math.max(count, RecipeGraphExporter.ingredientCount(definition, ingredient)), path);
+                    addEdge(direction, edge);
+                    group.addProperty("membership", "generated/runtime-dumps/tags.json#item_tags/" + tagId);
+                } catch (RuntimeException | LinkageError error) {
+                    incomplete(path + " ingredient count: " + error);
+                    group.addProperty("count_error", error.toString());
+                }
             } else {
                 try {
                     for (ItemStack stack : ingredient.getItems()) {
+                        if (stack.isEmpty()) continue;
                         if (count > 1) stack = stack.copyWithCount(count);
                         JsonObject edge = itemEdge(stack, path);
                         alternatives.add(edge.deepCopy());
                         addEdge(direction, edge);
                     }
                 } catch (Throwable ignored) {
-                    return;
+                    return false;
                 }
             }
             group.add("alternatives", alternatives);
-            inputGroups.add(group);
+            if (direction == Direction.INPUT) inputGroups.add(group);
             evidence("edge", path);
+            return group.has("membership") || !alternatives.isEmpty();
         }
 
         private void item(ItemStack stack, Direction direction, String path) {

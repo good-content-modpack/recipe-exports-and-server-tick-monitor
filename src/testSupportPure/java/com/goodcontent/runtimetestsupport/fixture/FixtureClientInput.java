@@ -1,5 +1,8 @@
 package com.goodcontent.runtimetestsupport.fixture;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.Properties;
 import java.util.UUID;
@@ -11,6 +14,7 @@ public record FixtureClientInput(String run, UUID nonce, String player, UUID pla
                 || player == null || !player.matches("[A-Za-z0-9_]{1,16}") || client == null || bridge == null
                 || !playerId.equals(UUID.nameUUIDFromBytes(("OfflinePlayer:" + player).getBytes(java.nio.charset.StandardCharsets.UTF_8)))
                 || client.getFileName() == null || bridge.getFileName() == null || client.getParent() == null || bridge.getParent() == null
+                || client.getParent().getFileName() == null || bridge.getParent().getFileName() == null
                 || !client.isAbsolute() || !bridge.isAbsolute() || !client.equals(client.normalize())
                 || !bridge.equals(bridge.normalize()) || !client.getFileName().toString().matches("client(?:-[0-9]+)?")
                 || !"runtime-diagnostics".equals(bridge.getFileName().toString())
@@ -36,9 +40,22 @@ public record FixtureClientInput(String run, UUID nonce, String player, UUID pla
 
     public void requireActual(Path directory, UUID actualId, String actualName, String accessToken) {
         // portablemc 4.4.1 OfflineAuthSession supplies an empty token. Never accept a real credential.
-        if (!client.equals(directory.toAbsolutePath().normalize()) || !playerId.equals(actualId)
-                || !player.equals(actualName) || !"".equals(accessToken))
+        if (directory == null || !playerId.equals(actualId) || !player.equals(actualName) || !"".equals(accessToken))
             throw new IllegalArgumentException("offline launch differs from its bound empty-token client identity");
+        // Check the received path before any lexical normalization: a symlink
+        // followed by .. can change which physical directory is selected.
+        Path actual = directory.toAbsolutePath();
+        if (!actual.equals(actual.normalize()) || !client.equals(actual))
+            throw new IllegalArgumentException("offline launch differs from its bound client directory");
+        for (Path part = actual; part != null; part = part.getParent()) {
+            if (!Files.isDirectory(part, LinkOption.NOFOLLOW_LINKS))
+                throw new IllegalArgumentException("offline client directory has missing or linked ancestry");
+        }
+        try {
+            if (!actual.toRealPath().equals(client)) throw new IllegalArgumentException("offline client physical directory changed");
+        } catch (IOException error) {
+            throw new IllegalArgumentException("cannot verify offline client physical directory", error);
+        }
     }
 
     public void requireOnboardingRequest(String text) {

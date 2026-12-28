@@ -1,6 +1,5 @@
 package com.goodcontent.runtimetestsupport.whale;
 
-import java.nio.file.Path;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.world.entity.Entity;
@@ -29,14 +28,14 @@ public final class WhaleClientObserver {
             if (!"true".equals(System.getProperty("bc.pack_test.whale.enabled"))) return false;
             try {
                 var binding = WhaleObservation.Binding.read(System.getProperties());
-                binding.validateClientDirectory(mc.gameDirectory.toPath().toAbsolutePath().normalize());
+                binding.validateClientDirectory(mc.gameDirectory.toPath().toAbsolutePath());
                 state = WhaleObservation.State.idle(binding);
             } catch (Exception invalid) { return false; }
         }
         if (state == null || state.closed()) return false;
         try {
             var binding = WhaleObservation.Binding.read(System.getProperties());
-            binding.validateClientDirectory(mc.gameDirectory.toPath().toAbsolutePath().normalize());
+            binding.validateClientDirectory(mc.gameDirectory.toPath().toAbsolutePath());
             if (!state.binding().equals(binding)) { clear(); return false; }
         } catch (Exception invalid) { clear(); return false; }
         boolean online = networkConnected(mc) && mc.level != null && mc.player != null;
@@ -65,14 +64,21 @@ public final class WhaleClientObserver {
     }
     @SubscribeEvent
     public static void disconnect(ClientPlayerNetworkEvent.LoggingOut event) {
-        if (initialized && state != null) clear();
+        if (initialized && state != null) {
+            var next = state.loggedOut(connected);
+            if (next != state) { state = next; joinedEntity = null; }
+        }
     }
     @SubscribeEvent
     public static void join(EntityJoinLevelEvent event) {
+        // Physical client distribution can also dispatch integrated server events.
+        if (!(event.getLevel() instanceof ClientLevel level)) return;
         Minecraft mc = Minecraft.getInstance();
-        if (!active(mc) || event.getLevel() != mc.level || !(event.getLevel() instanceof ClientLevel)) return;
-        // EntityJoinLevelEvent fires before insertion; exact reference is checked on subsequent ticks.
+        if (level != mc.level || !mc.isSameThread()) return;
         Entity entity = event.getEntity();
+        String configured = initialized ? null : System.getProperty("bc.pack_test.whale.entity_uuid");
+        if (!WhaleObservation.candidateJoin(state, configured, entity.getUUID().toString()) || !active(mc)) return;
+        // EntityJoinLevelEvent fires before insertion; exact reference is checked on subsequent ticks.
         var observed = new WhaleObservation.Observation(mc.level, entity, mc.player.getUUID().toString(),
             entity.getUUID().toString(), String.valueOf(ForgeRegistries.ENTITY_TYPES.getKey(entity.getType())),
             mc.level.dimension().location().toString(), networkConnected(mc), entity.level() == mc.level);

@@ -1,5 +1,6 @@
 package com.goodcontent.recipeexports;
 
+import com.google.gson.JsonNull;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonArray;
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class RecipeGraphExporterTest {
@@ -55,7 +57,7 @@ final class RecipeGraphExporterTest {
                             throw new IllegalStateException(error);
                         }
                     })
-                    .map(path -> Path.of("src/main/java").relativize(path).toString())
+                    .map(path -> Path.of("src/main/java").relativize(path).toString().replace(java.io.File.separatorChar, '/'))
                     .collect(java.util.stream.Collectors.toSet());
         }
         assertEquals(allowed, matches);
@@ -94,7 +96,7 @@ final class RecipeGraphExporterTest {
                 "src/main/java/com/goodcontent/recipeexports/ReflectiveRecipeFamilyAdapter.java"));
         assertTrue(adapter.contains("vectorwing.farmersdelight.common.crafting.CuttingBoardRecipe"));
         assertTrue(adapter.contains("com.chefmooon.ubesdelight.common.crafting.BakingMatRecipe"));
-        String method = adapter.substring(adapter.indexOf("private void rollableToolRecipe"),
+        String method = adapter.substring(adapter.indexOf("void rollableToolRecipe"),
                 adapter.indexOf("private void kaleidoscopeChopping"));
         assertTrue(method.contains("authoritativeOutputs = true"));
         assertTrue(method.contains("invokeNoArg(recipe, \"getRollableResults\")"));
@@ -166,6 +168,17 @@ final class RecipeGraphExporterTest {
     }
 
     @Test
+    void ediblePublicationUsesSeparateCommandAndNeverClaimsTheFullDump() throws Exception {
+        var root = java.nio.file.Path.of("src/main/java/com/goodcontent/recipeexports");
+        String exporter = java.nio.file.Files.readString(root.resolve("RecipeGraphExporter.java"));
+        assertTrue(exporter.contains("generatedAt, server, \"edible\");"));
+        assertTrue(exporter.contains("generatedAt, server, \"dump\");"));
+        assertTrue(exporter.contains("\":/runtimedata \" + subcommand"));
+        assertTrue(java.nio.file.Files.readString(root.resolve("RecipeGraphCommands.java")).contains("literal(\"edible\")"));
+        assertFalse(java.nio.file.Files.readString(root.resolve("RuntimeSnapshotWriter.java")).contains("edible-items.json"));
+    }
+
+    @Test
     void tradeSamplingSeedsAreStableAndDistinguishSamples() {
         long first = RuntimeEvidenceExporter.tradeSeed("minecraft:farmer", "minecraft:plains", 2, 3, 0);
         assertEquals(first, RuntimeEvidenceExporter.tradeSeed("minecraft:farmer", "minecraft:plains", 2, 3, 0));
@@ -174,21 +187,104 @@ final class RecipeGraphExporterTest {
     }
 
     @Test
-    void worldDependentMapTradesAreDeferredBeforeTheirFactoriesRun() {
-        assertTrue(RuntimeEvidenceExporter.isWorldDependentTradeListing(
-                "com.goodcontent.timedexpeditions.trade.DimensionalFontMapListing"));
-        assertTrue(RuntimeEvidenceExporter.isWorldDependentTradeListing(
-                "net.minecraft.world.entity.npc.VillagerTrades$TreasureMapForEmeralds"));
-        assertFalse(RuntimeEvidenceExporter.isWorldDependentTradeListing(
-                "net.minecraft.world.entity.npc.VillagerTrades$ItemsForEmeralds"));
-        assertFalse(RuntimeEvidenceExporter.isWorldDependentTradeListing(
-                "example.SafeItemListing"));
+    void tradeFactoryAdmissionSamplesOnlyReviewedExactClasses() throws Exception {
+        ClassLoader loader = getClass().getClassLoader();
+        String npc = "net.minecraft.world.entity.npc.VillagerTrades$";
+        Class<?> map = Class.forName(npc + "TreasureMapForEmeralds", false, loader);
+        Class<?> local = Class.forName(npc + "ItemsForEmeralds", false, loader);
+        // A typical third-party adapter can have an innocuous anonymous class name,
+        // regardless of whether its delegate generates a map or an ordinary item.
+        net.minecraft.world.entity.npc.VillagerTrades.ItemListing opaque = (entity, rng) -> null;
+        java.util.ArrayList<Integer> calls = new java.util.ArrayList<>();
+        java.util.function.IntPredicate sampler = index -> { calls.add(index); return true; };
+        assertEquals("unclassified_listing_not_executed", RuntimeEvidenceExporter.sampleReviewedListing(opaque.getClass(), sampler));
+        assertEquals("world_dependent_map_generation", RuntimeEvidenceExporter.sampleReviewedListing(map, sampler));
+        assertTrue(calls.isEmpty());
+        assertNull(RuntimeEvidenceExporter.sampleReviewedListing(local, sampler));
+        assertEquals(java.util.stream.IntStream.range(0, 16).boxed().toList(), calls);
+    }
+
+    @Test
+    void missingTradeLevelAndSlotRecordContextWithoutDroppingLaterSlots() {
+        var surviving = new java.util.ArrayList<Integer>();
+        JsonArray issues = new JsonArray();
+        RuntimeEvidenceExporter.visitListings(null, "farmer/plains/2", issues, surviving::add);
+        var listings = new net.minecraft.world.entity.npc.VillagerTrades.ItemListing[] { null, (entity, rng) -> null };
+        RuntimeEvidenceExporter.visitListings(listings, "farmer/plains/3", issues, surviving::add);
+        assertEquals(List.of(1), surviving);
+        assertEquals(2, issues.size());
+        assertTrue(issues.toString().contains("farmer/plains/2"));
+        assertTrue(issues.toString().contains("farmer/plains/3/0"));
+    }
+
+    @Test
+    void lootNullAndThrowingRowsAreNeverCountedAsSerializedTables() {
+        JsonObject tables = new JsonObject();
+        JsonArray issues = new JsonArray();
+        RuntimeEvidenceExporter.collectLootTable("test:json_null", () -> JsonNull.INSTANCE, tables, issues);
+        RuntimeEvidenceExporter.collectLootTable("test:missing", () -> null, tables, issues);
+        RuntimeEvidenceExporter.collectLootTable("test:broken", () -> { throw new IllegalStateException("lookup"); }, tables, issues);
+        RuntimeEvidenceExporter.collectLootTable("test:later", JsonObject::new, tables, issues);
+        assertEquals(Set.of("test:later"), tables.keySet());
+        assertEquals(3, issues.size());
+        assertTrue(issues.toString().contains("test:broken"));
+    }
+
+    @Test
+    void recipeRowsRetainMetadataAndIdentityFailuresWithoutLosingLaterExports() {
+        var exports = RecipeGraphExporter.guardedRecipes(List.of("later", "metadata", "unidentified"), name -> {
+            if (name.equals("unidentified")) throw new IllegalStateException("broken id");
+            return "test:" + name;
+        }, (name, id) -> {
+            if (name.equals("metadata")) throw new NoClassDefFoundError("missing adapter type");
+            JsonObject row = new JsonObject();
+            row.addProperty("id", id);
+            return new RecipeGraphExporter.RecipeExport(row, "test:ok", false, false);
+        });
+        assertEquals(3, exports.size());
+        assertTrue(exports.get(0).row().get("id").getAsString().equals("test:later"));
+        assertTrue(exports.get(1).row().get("id").getAsString().equals("test:metadata"));
+        assertFalse(exports.get(1).row().get("parsed").getAsBoolean());
+        assertTrue(exports.get(2).row().get("id").isJsonNull());
+        assertEquals(2, exports.stream().filter(row -> row.error() && row.partial()).count());
+    }
+
+    @Test
+    void edibleAndRegistryLookupSharePerItemFailureBoundary() {
+        JsonArray issues = new JsonArray();
+        var items = RecipeGraphExporter.sampleFood(List.of("test:a", "test:b", "test:c"), key -> {
+            if (key.endsWith(":a")) throw new IllegalStateException("mod default stack");
+            return key.endsWith(":b") ? null : new JsonObject();
+        }, issues);
+        assertEquals(Set.of("test:c"), items.keySet());
+        assertEquals("test:a", issues.get(0).getAsJsonObject().get("id").getAsString());
+        RecipeGraphExporter.guardedFood("test:d", () -> { throw new NoClassDefFoundError("food type"); }, issues);
+        assertEquals(2, issues.size());
+        assertFalse(RecipeGraphExporter.isComplete(0, 0, issues.size()));
+    }
+
+    @Test
+    void knownOutputCannotQualifyHiddenInputsButVerifiedContextCan() {
+        JsonArray empty = new JsonArray();
+        JsonArray outputs = new JsonArray();
+        outputs.add(new JsonObject());
+        assertTrue(RecipeGraphExporter.hasNavigableOutcome(outputs, empty, empty));
+        assertFalse(RecipeGraphExporter.hasNavigableInput(empty, empty, empty, false));
+        assertTrue(RecipeGraphExporter.hasNavigableInput(empty, empty, empty, true));
+        assertTrue(RecipeGraphExporter.hasNavigableInput(empty, outputs, empty, false));
     }
 
     @Test
     void serializedIngredientCountsSurviveNormalization() {
         assertEquals(4, RecipeGraphExporter.ingredientCount(
                 JsonParser.parseString("{\"tag\":\"forge:ingots/iron\",\"count\":4}"), null));
+        var tag = JsonParser.parseString("{\"tag\":\"forge:ingots/iron\"}");
+        assertEquals(3, RecipeGraphExporter.resolveIngredientCount(tag, () -> new int[]{3, 3}));
+        assertThrows(IllegalStateException.class, () -> RecipeGraphExporter.resolveIngredientCount(tag, () -> {
+            throw new IllegalStateException("tag expansion failed");
+        }));
+        assertThrows(IllegalArgumentException.class, () -> RecipeGraphExporter.resolveIngredientCount(tag, () -> new int[0]));
+        assertThrows(IllegalArgumentException.class, () -> RecipeGraphExporter.resolveIngredientCount(tag, () -> new int[]{1, 4}));
     }
 
     @Test

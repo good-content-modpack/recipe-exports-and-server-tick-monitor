@@ -12,7 +12,10 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.AABB;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.level.LevelEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.registries.ForgeRegistries;
@@ -46,6 +49,8 @@ public final class SystemsInteractionClientProbe {
         int sequence,requests,matchedTick=-1,renderTick=-1,renders;
         boolean targetInFrustum;
         Session(Minecraft mc,JsonObject in){level=mc.level;player=mc.player.getUUID();binding=binding(in);startTick=mc.player.tickCount;}
+        boolean active(Minecraft mc){return mc.level==level&&mc.player!=null&&player.equals(mc.player.getUUID())
+                &&mc.getConnection()!=null&&mc.player.tickCount-startTick<=12_000&&System.nanoTime()-started<=600_000_000_000L&&requests<256;}
     }
     public static Map<String,Object> run(Minecraft mc,JsonObject in) {
         need(mc.isSameThread()&&mc.player!=null&&mc.level!=null&&mc.getConnection()!=null&&mc.gameMode!=null,"native connected client thread required");
@@ -55,15 +60,17 @@ public final class SystemsInteractionClientProbe {
                 &&Math.abs(mc.player.getZ()-1_000_000)<=128&&Math.abs(mc.player.getY()-316)<=32,"client outside normal Survival core");
         String action=in.get("action").getAsString();need(ACTIONS.contains(action),"unknown systems client action");
         need(in.get("player").getAsString().equals(mc.player.getUUID().toString()),"systems client player mismatch");
-        if(session==null){need(action.equals("systems-client-observe"),"no client episode");session=new Session(mc,in);}
-        Session s=session;need(s.level==mc.level&&s.player.equals(mc.player.getUUID())&&s.binding.equals(binding(in)),"client systems session/candidate drift");
-        int seq=in.get("sequence").getAsInt();need(seq>s.sequence,"client systems replay");s.sequence=seq;
-        need(++s.requests<=256&&mc.player.tickCount-s.startTick<=12_000&&System.nanoTime()-s.started<=600_000_000_000L,"client systems finite budget exceeded");
-        if(action.equals("systems-client-finish")){
-            Map<String,Object> result=Map.of("ready",true,"complete",false,"origin","observer closed; server transactions and framebuffer review remain independent");
-            session=null;return result;
-        }
-        String stage=in.get("stage").getAsString();need(STAGES.contains(stage),"unknown systems client stage");
+        var requestBinding=binding(in);
+        int seq=in.get("sequence").getAsInt();
+        if(retireExpired(mc))return closed(false,"prior observer expired or lost its client level");
+        boolean finish=action.equals("systems-client-finish");
+        if(finish&&session==null)return closed(false,"no live client episode");
+        String stage=finish?"":in.get("stage").getAsString();
+        need(finish||STAGES.contains(stage),"unknown systems client stage");
+        if(session==null)session=new Session(mc,in);
+        Session s=session;need(s.binding.equals(requestBinding),"client systems session/candidate drift");
+        need(seq>s.sequence,"client systems replay");s.sequence=seq;++s.requests;
+        if(finish){session=null;return closed(true,"observer closed; server transactions and framebuffer review remain independent");}
         if(!stage.equals(s.stage)){s.stage=stage;s.matchedTick=-1;s.renderTick=-1;s.renders=0;s.targetInFrustum=false;}
         Map<String,Object> observed=new LinkedHashMap<>();
         boolean matches=false;
@@ -113,6 +120,21 @@ public final class SystemsInteractionClientProbe {
         out.put("limitation","Native BE/state arrival only, NOT server conservation, packet ordering adversarial cases, visible lid/rope semantics or screenshot acceptance. No frames captured by this observer; complete stays false until parent composes server checks and reviews real frames. Parent must aim camera without this observer synthesizing keys/pointers.");
         return out;
     }
+    private static Map<String,Object> closed(boolean ready,String reason){
+        return Map.of("ready",ready,"passed",false,"complete",false,"closed",true,"origin",reason);
+    }
+    private static boolean retireExpired(Minecraft mc){
+        if(session==null||session.active(mc))return false;
+        session=null; // the outer fixture's durable run/nonce/sequence claim survives this release
+        return true;
+    }
+    @SubscribeEvent public static void tick(TickEvent.ClientTickEvent event){
+        if(event.phase==TickEvent.Phase.END)retireExpired(Minecraft.getInstance());
+    }
+    @SubscribeEvent public static void unload(LevelEvent.Unload event){
+        if(session!=null&&event.getLevel()==session.level)session=null;
+    }
+    @SubscribeEvent public static void logout(ClientPlayerNetworkEvent.LoggingOut event){session=null;}
     @SubscribeEvent public static void rendered(RenderLevelStageEvent event){
         Session s=session;if(s==null||s.matchedTick<0||event.getStage()!=RenderLevelStageEvent.Stage.AFTER_PARTICLES)return;
         Minecraft mc=Minecraft.getInstance();if(mc.level!=s.level||mc.player==null||!s.player.equals(mc.player.getUUID()))return;

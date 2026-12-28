@@ -1,7 +1,5 @@
 package com.goodcontent.recipeexports.diagnostics;
 
-import net.minecraftforge.api.distmarker.Dist;
-import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -40,11 +38,6 @@ public final class PlaytestDiagnostics {
             LOG.status("common", version("recipe_exports"), source(), () -> PlaytestLog.fields("enabled", true));
         }
     }
-    @Mod.EventBusSubscriber(modid = "recipe_exports", value = Dist.CLIENT)
-    public static final class Client {
-        @SubscribeEvent public static void tick(TickEvent.ClientTickEvent event) {
-            if (event.phase == TickEvent.Phase.END && LOG.enabled("summary")) LOG.summary("client");
-        }
-        @SubscribeEvent public static void logout(ClientPlayerNetworkEvent.LoggingOut event) { LOG.reset("client"); }
-    }
+    // All detail producers are server-side. The integrated client's tick/logout
+    // must not consume or clear the logical server's shared aggregation window.
 }

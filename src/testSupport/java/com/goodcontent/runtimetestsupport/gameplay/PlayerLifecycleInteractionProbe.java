@@ -14,6 +14,7 @@ import com.goodcontent.perliferpgstats.common.data.StatsCap;
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnPoint;
 import com.goodcontent.scoutyourspawn.respawn.PersonalRespawnService;
 import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureRespawnTiming;
 import com.google.gson.JsonObject;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -78,8 +79,10 @@ public final class PlayerLifecycleInteractionProbe {
         final int poolsBefore;
         ServerPlayer replacement;
         String phase = "preparing";
-        int lastSequence, clones, respawns, finals, killTick;
+        int lastSequence, clones, respawns, finals, killTick, respawnTick = -1;
         boolean canceling, lateCanceled, ledgerAtClone;
+        Map<String, Object> terminal;
+        boolean closed() { return terminal != null; }
         Session(ServerPlayer p, JsonObject input) {
             server = p.server; player = p.getUUID(); original = p;
             binding = binding(); startedTick = server.getTickCount();
@@ -151,31 +154,42 @@ public final class PlayerLifecycleInteractionProbe {
                         });
             }
             session = prepared;
-            player.teleportTo(player.serverLevel(), TOTEM.getX() + .5, TOTEM.getY(), TOTEM.getZ() + 2.5, 0, 0);
-            boolean accepted = ArenaMatchService.handleButton(player, totem, 1);
-            check(accepted && ArenaMatchService.containsLifeRecordParticipant(player), "native trial did not start");
-            check(LifeRecords.inArena(player), "actual Arena -> Door typed eligibility bridge not registered/consumed");
-            check(player.getPersistentData().contains(SNAPSHOT, 10), "native kit snapshot absent");
-            check(!session.inventory.equals(player.getInventory().save(new ListTag())), "native loaned kit did not replace ordinary inventory");
-            check(player.experienceLevel == 0, "native kit must stash ordinary XP");
-            session.phase = "arena_active";
-            addEvent("native_trial_start", player, Map.of("typed_door_bridge", true));
-            return observe(player);
+            try {
+                player.teleportTo(player.serverLevel(), TOTEM.getX() + .5, TOTEM.getY(), TOTEM.getZ() + 2.5, 0, 0);
+                boolean accepted = ArenaMatchService.handleButton(player, totem, 1);
+                check(accepted && ArenaMatchService.containsLifeRecordParticipant(player), "native trial did not start");
+                check(LifeRecords.inArena(player), "actual Arena -> Door typed eligibility bridge not registered/consumed");
+                check(player.getPersistentData().contains(SNAPSHOT, 10), "native kit snapshot absent");
+                check(!session.inventory.equals(player.getInventory().save(new ListTag())), "native loaned kit did not replace ordinary inventory");
+                check(player.experienceLevel == 0, "native kit must stash ordinary XP");
+                session.phase = "arena_active";
+                addEvent("native_trial_start", player, Map.of("typed_door_bridge", true));
+                return observe(player);
+            } catch (RuntimeException failure) { return terminalFailure(prepared, "start_failed", failure); }
         }
         Session s = requireSession(player, input, binding);
+        if (s.closed()) return s.terminal;
+        try {
+            return step(s, player, action);
+        } catch (RuntimeException failure) { return terminalFailure(s, "action_failed", failure); }
+    }
+
+    private static Map<String, Object> step(Session s, ServerPlayer player, String action) {
         return switch (action) {
             case "lifecycle-kill" -> {
                 requireCore(player);
                 check(s.phase.equals("arena_active") && player == s.original && player.isAlive(), "wrong native death stage");
                 check(player.server.getTickCount() - s.startedTick >= 2, "allow native collection ticks before death");
                 check(LifeRecords.inArena(player), "Door lost native match membership before death");
-                s.phase = "awaiting_native_respawn"; s.killTick = player.server.getTickCount();
+                s.phase = "native_death_in_progress"; s.killTick = player.server.getTickCount();
                 // Public native HP-damage/void bypass, not direct die/finalDeath or a forged Forge event.
                 boolean accepted = player.hurt(player.damageSources().fellOutOfWorld(), 100_000f);
                 check(accepted && !player.isAlive(), "native void damage did not actually kill real player");
                 check(s.finals == 1 && RevivalManager.isFinalized(player), "exactly one actual confirmed FinalDeath required");
                 assertLedger(player);
+                check(!s.closed(), "lifecycle observer already recorded a native death failure");
                 addEvent("native_void_death_returned", player, Map.of("damage_accepted", accepted));
+                s.phase = "awaiting_native_respawn";
                 yield observe(player);
             }
             case "lifecycle-observe" -> observe(player);
@@ -190,7 +204,8 @@ public final class PlayerLifecycleInteractionProbe {
                 check(!ArenaMatchService.containsLifeRecordParticipant(player), "native match survived fixture");
                 s.phase = "complete";
                 // Keep observations in the result; the dedicated fixture owns authored platform/spawn/sentinel.
-                yield observe(player);
+                s.terminal = Map.copyOf(observe(player));
+                yield s.terminal;
             }
             default -> throw new IllegalStateException("unknown lifecycle action " + action);
         };
@@ -306,7 +321,8 @@ public final class PlayerLifecycleInteractionProbe {
         result.put("ready", true); result.put("passed", passed);
         s.phase = passed ? "negative_verified" : "negative_failed";
         result.put("phase", s.phase);
-        // Return the complete independent failures so the harness can retain evidence THEN fail; never silently repair them.
+        // Retain the independent failures and disarm all event collectors before returning.
+        if (!passed) s.terminal = Map.copyOf(result);
         return result;
     }
 
@@ -327,7 +343,7 @@ public final class PlayerLifecycleInteractionProbe {
         boolean ledger = record(player).lifeId().equals(s.life) && recap(record(player)).equals(s.recap);
         boolean contained = ArenaMatchService.containsLifeRecordParticipant(player);
         boolean snapshotGone = !player.getPersistentData().contains(SNAPSHOT);
-        boolean settled = witnessed && player.server.getTickCount() - s.killTick >= 3;
+        boolean settled = FixtureRespawnTiming.settled(witnessed, s.respawnTick, player.server.getTickCount());
         if (s.phase.equals("awaiting_native_respawn") && settled) {
             check(s.finals == 1, "native replacement must follow exactly one accepted death");
             check(sameInventory && sameXp && snapshotGone, "native Arena replacement lost ordinary inventory/XP or leaked snapshot/kit");
@@ -342,6 +358,7 @@ public final class PlayerLifecycleInteractionProbe {
         result.put("passed", List.of("respawn_verified", "negative_verified", "complete").contains(s.phase));
         result.put("candidate_binding", s.binding); result.put("player", s.player.toString());
         result.put("server_tick", player.server.getTickCount());
+        result.put("native_death_tick", s.killTick); result.put("native_respawn_tick", s.respawnTick);
         result.put("old_player_identity", System.identityHashCode(s.original));
         result.put("current_player_identity", System.identityHashCode(player));
         result.put("replacement_witnessed", witnessed); result.put("native_clone_events", s.clones);
@@ -379,17 +396,23 @@ public final class PlayerLifecycleInteractionProbe {
     public static void cloned(PlayerEvent.Clone event) {
         if (!(event.getEntity() instanceof ServerPlayer next) || !observing(next)) return;
         Session s = session;
-        check(event.getOriginal() == s.original && next != s.original && event.isWasDeath(), "not the real native death replacement");
-        s.clones++; s.replacement = next; s.ledgerAtClone = ledgerEqual(next);
-        addEvent("native_player_clone", next, Map.of("was_death", event.isWasDeath(), "distinct_java_identity", true));
+        if (!s.phase.equals("awaiting_native_respawn")) return;
+        try {
+            check(s.clones == 0 && event.getOriginal() == s.original && next != s.original && event.isWasDeath(), "not one real native death replacement");
+            s.clones++; s.replacement = next; s.ledgerAtClone = ledgerEqual(next);
+            addEvent("native_player_clone", next, Map.of("was_death", event.isWasDeath(), "distinct_java_identity", true));
+        } catch (RuntimeException failure) { terminalFailure(s, "clone_failed", failure); }
     }
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void respawned(PlayerEvent.PlayerRespawnEvent event) {
         if (!(event.getEntity() instanceof ServerPlayer next) || !observing(next)) return;
         Session s = session;
-        check(next == s.replacement && next != s.original && !event.isEndConquered(), "respawn was not native death replacement");
-        s.respawns++;
-        addEvent("native_player_respawn", next, Map.of("end_conquered", event.isEndConquered()));
+        if (!s.phase.equals("awaiting_native_respawn")) return;
+        try {
+            check(s.respawns == 0 && next == s.replacement && next != s.original && !event.isEndConquered(), "respawn was not one native death replacement");
+            s.respawns++; s.respawnTick = s.server.getTickCount();
+            addEvent("native_player_respawn", next, Map.of("end_conquered", event.isEndConquered()));
+        } catch (RuntimeException failure) { terminalFailure(s, "respawn_failed", failure); }
     }
     @SubscribeEvent
     public static void finalDeath(InjuryEvent.FinalDeath event) {
@@ -404,20 +427,31 @@ public final class PlayerLifecycleInteractionProbe {
     }
     @SubscribeEvent
     public static void serverTick(TickEvent.ServerTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || session == null || event.getServer() != session.server) return;
-        // Independent wall/native tick budgets checked on every request; this observer never triggers respawn/repair.
-        if (System.nanoTime() - session.startedNanos > WALL_BUDGET_NANOS
-                || event.getServer().getTickCount() - session.startedTick > TICK_BUDGET) session.phase = "expired";
+        if (event.phase != TickEvent.Phase.END || session == null || session.closed() || event.getServer() != session.server) return;
+        if (expired(session)) terminalFailure(session, "expired", new IllegalStateException("lifecycle deadline expired"));
+    }
+
+    private static boolean expired(Session s) {
+        return System.nanoTime() - s.startedNanos > WALL_BUDGET_NANOS || s.server.getTickCount() - s.startedTick > TICK_BUDGET;
+    }
+
+    private static Map<String, Object> terminalFailure(Session s, String phase, RuntimeException problem) {
+        if (s.closed()) return s.terminal;
+        String priorPhase = s.phase;
+        s.phase = phase;
+        s.terminal = Map.of("phase", phase, "failed_from", priorPhase, "ready", true, "passed", false, "failure", problem.toString(),
+                "candidate_binding", s.binding, "player", s.player.toString(), "server_tick", s.server.getTickCount(), "native_events", List.copyOf(s.events));
+        return s.terminal;
     }
 
     private static boolean observing(ServerPlayer p) {
-        return session != null && !List.of("complete", "expired").contains(session.phase)
+        return session != null && !session.closed() && !session.phase.equals("complete")
                 && p.server == session.server && p.getUUID().equals(session.player);
     }
     private static Session requireSession(ServerPlayer p, JsonObject input, Map<String, String> binding) {
         Session s = session; check(s != null, "no armed lifecycle episode");
         check(s.server == p.server && s.player.equals(p.getUUID()) && s.binding.equals(binding), "lifecycle episode/candidate drift");
-        check(System.nanoTime() - s.startedNanos <= WALL_BUDGET_NANOS && p.server.getTickCount() - s.startedTick <= TICK_BUDGET, "lifecycle deadline expired");
+        if (!s.closed() && expired(s)) terminalFailure(s, "expired", new IllegalStateException("lifecycle deadline expired"));
         int sequence = input.get("sequence").getAsInt();
         check(sequence > s.lastSequence, "replayed lifecycle action"); s.lastSequence = sequence;
         return s;

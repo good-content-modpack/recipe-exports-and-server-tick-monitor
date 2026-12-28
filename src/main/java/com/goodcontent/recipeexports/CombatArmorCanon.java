@@ -35,7 +35,13 @@ final class CombatArmorCanon {
         double trash = nearestRank(armor, 0.50);
         double elite = nextDistinctOrStep(distinct, nearestRank(armor, 0.75), trash);
         double boss = nextDistinctOrStep(distinct, nearestRank(armor, 0.90), elite);
-        return new Representatives(trash, elite, boss);
+        var result = new Representatives(trash, elite, boss);
+        if (!(0.0 <= trash && trash < result.trashEliteBoundary() && result.trashEliteBoundary() < elite
+                && elite < result.eliteBossBoundary() && result.eliteBossBoundary() < boss && boss <= ARMOR_CAP)) {
+            throw new IllegalArgumentException("Cannot represent three strictly ordered armor tiers under cap " + ARMOR_CAP
+                    + ": trash=" + trash + " elite=" + elite + " boss=" + boss);
+        }
+        return result;
     }
 
     static double nearestRank(List<Double> sortedValues, double percentile) {

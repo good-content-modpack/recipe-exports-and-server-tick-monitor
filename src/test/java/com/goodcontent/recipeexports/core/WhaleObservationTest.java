@@ -77,6 +77,32 @@ class WhaleObservationTest {
         Files.createSymbolicLink(clientAlias, b.fixture().getParent().resolve("client-0"));
         assertThrows(Exception.class, () -> b.validateClientDirectory(clientAlias));
     }
+    @Test void shallowAbsoluteFixturePathsReportIoException() {
+        Path fsRoot = root.getRoot();
+        for (Path path : java.util.List.of(fsRoot, fsRoot.resolve("restart/fixture/runtime-diagnostics"))) {
+            Binding binding = new Binding(RUN, NONCE, PLAYER, ENTITY, HASH, HASH, HASH, HASH, path);
+            assertThrows(java.io.IOException.class, binding::validateFixture);
+        }
+    }
+
+    @Test void rejectsClockRegressionAfterFirstAcceptedTick() throws Exception {
+        var witness = observed(new Object(), new Object());
+        var first = State.idle(binding()).join(witness, 10, 100).tick(witness, 11, 200);
+        var regressed = first.tick(witness, 12, 150);
+        assertTrue(regressed.closed());
+        assertNull(regressed.receipt());
+    }
+
+    @Test void unrelatedJoinNeverCrossesTheExpensiveBindingBoundary() throws Exception {
+        State idle = State.idle(binding());
+        assertFalse(WhaleObservation.candidateJoin(null, ENTITY, NONCE));
+        assertTrue(WhaleObservation.candidateJoin(null, ENTITY, ENTITY));
+        assertFalse(WhaleObservation.candidateJoin(idle, NONCE, NONCE));
+        assertTrue(WhaleObservation.candidateJoin(idle, NONCE, ENTITY));
+        var joined = idle.join(observed(new Object(), new Object()), 10, 0);
+        assertFalse(WhaleObservation.candidateJoin(joined, ENTITY, ENTITY));
+        assertFalse(WhaleObservation.candidateJoin(idle.disconnect(), ENTITY, ENTITY));
+    }
     @Test void noJoinAndWrongObservationsCannotCount() throws Exception {
         State idle = State.idle(binding());
         Object level = new Object(), entity = new Object();
@@ -126,6 +152,19 @@ class WhaleObservationTest {
         assertFalse(done.receipt().contains("\n"));
         assertSame(done, done.tick(good, 13, 105));
         assertSame(done, done.join(good, 14, 106));
+    }
+    @Test void menuLogoutDoesNotConsumeTheLaterNativeClientSession() throws Exception {
+        var idle = State.idle(binding());
+        assertSame(idle, idle.loggedOut(false));
+        var good = observed(new Object(), new Object());
+        var joined = idle.loggedOut(false).join(good, 10, 100);
+        assertNotSame(idle, joined);
+        var closed = joined.loggedOut(true);
+        assertTrue(closed.closed());
+        assertNull(closed.tick(good, 11, 101).receipt());
+        var done = joined.tick(good, 11, 101).tick(good, 12, 102);
+        assertNotNull(done.receipt());
+        assertSame(done, done.loggedOut(true));
     }
     @Test void disconnectExpiryAndClockRegressionArePermanent() throws Exception {
         Observation good = observed(new Object(), new Object());

@@ -2,6 +2,7 @@ package com.goodcontent.recipeexports;
 
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -31,9 +32,14 @@ public final class DebugWorldProbe {
 
     private static void exitVerifiedFixtureIfRequested(Minecraft client) {
         var gate = verifyExitGate;
-        if (gate == null || gate.started() || !ReflectiveEmiReadinessAdapter.isLoaded()) return;
+        if (gate == null) return;
         var identity = actualIdentity(client);
-        if (identity == null || !gate.claim(identity, true)) return;
+        if (!gate.matches(identity)) {
+            verifyExitGate = null;
+            return;
+        }
+        if (!ReflectiveEmiReadinessAdapter.isLoaded() || !gate.claim(identity, true)) return;
+        verifyExitGate = null; // Do not retain the unloaded server, level or player after exit.
         var server = client.getSingleplayerServer();
         // claim is one-shot BEFORE these normal native operations (clearLevel re-enters ticks).
         client.level.disconnect();
@@ -45,6 +51,11 @@ public final class DebugWorldProbe {
     }
 
     private DebugWorldProbe() {}
+
+    @SubscribeEvent
+    public static void onClientLogout(ClientPlayerNetworkEvent.LoggingOut event) {
+        verifyExitGate = null;
+    }
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {

@@ -1,6 +1,8 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
 import com.goodcontent.crossmodfixes.compat.emi.IngredientOrderSnapshot;
+import com.goodcontent.runtimetestsupport.fixture.FixtureEmiPath;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import dev.emi.emi.api.EmiApi;
 import dev.emi.emi.api.recipe.EmiPlayerInventory;
 import dev.emi.emi.api.recipe.EmiRecipe;
@@ -24,7 +26,8 @@ import java.util.Map;
  * injection, custom transfer handler or carried/nested bag search. */
 public final class EmiClientProbe {
     private static EmiRecipe transfer;
-    private static boolean separateContext;
+    private record MenuProof(Object player, Object level, AbstractContainerMenu menu, FixtureEmiPath path) {}
+    private static MenuProof menuProof;
     private static EmiRecipe explicitTarget;
     private static IngredientOrderSnapshot originalSnapshot;
     private static Map<EmiRecipe, Boolean> originalAvailability;
@@ -43,13 +46,16 @@ public final class EmiClientProbe {
             "backpack_equipped", equipped, "native_ring_slots", rings, "origin", "native Curios capability/sync observation");
     }
     public static Map<String, Object> ready(Minecraft mc, String path) {
+        menuProof = null;
+        transfer = null;
+        var scenario = new FixtureEmiPath(path);
         if (!(mc.screen instanceof AbstractContainerScreen<?> screen) || screen.getMenu() != mc.player.containerMenu)
             return Map.of("ready", false, "waiting", "authoritative native menu/screen");
         boolean equipped = CuriosApi.getCuriosInventory(mc.player).resolve().orElseThrow()
             .getStacksHandler("better_backpack").orElseThrow().getStacks().getStackInSlot(0).isEmpty() == false;
-        if (equipped != (path.equals("equipped") || path.endsWith("-equipped"))) return Map.of("ready", false, "waiting", "native Curios changed-stack sync");
+        if (equipped != scenario.equipped()) return Map.of("ready", false, "waiting", "native Curios changed-stack sync");
         boolean separate = screen.getMenu().getClass().getName().contains("sophisticatedbackpacks");
-        if (separate != path.startsWith("separate-")) return Map.of("ready", false, "waiting", "native separate menu packet");
+        if (separate != scenario.separate()) return Map.of("ready", false, "waiting", "native separate menu packet");
         if (EmiApi.getRecipeManager().getRecipesByOutput(EmiStack.of(Items.OAK_PLANKS)).isEmpty())
             return Map.of("ready", false, "waiting", "native EMI recipe manager");
         String menu = screen.getMenu().getClass().getName();
@@ -59,7 +65,12 @@ public final class EmiClientProbe {
             throw new IllegalStateException("native Curios V2 menu was not selected");
         if (path.startsWith("vanilla-") && (!(mc.screen instanceof InventoryScreen) || screen.getMenu() != mc.player.inventoryMenu))
             throw new IllegalStateException("partial native schema did not take production vanilla fallback");
-        separateContext = separate;
+        if (separate) {
+            boolean hasCrafting = screen.getMenu() instanceof net.p3pp3rf1y.sophisticatedcore.common.gui.StorageContainerMenuBase<?> storage
+                    && storage.getOpenOrFirstCraftingContainer(net.minecraft.world.item.crafting.RecipeType.CRAFTING).isPresent();
+            if (hasCrafting != scenario.expectsTransfer()) return Map.of("ready", false, "waiting", "native separate crafting upgrade sync");
+        }
+        menuProof = new MenuProof(mc.player, mc.level, screen.getMenu(), scenario);
         return Map.of("ready", true, "screen_class", screen.getClass().getName(), "menu_class", screen.getMenu().getClass().getName(),
             "menu_id", screen.getMenu().containerId, "backpack_equipped", equipped);
     }
@@ -70,6 +81,7 @@ public final class EmiClientProbe {
         EmiApi.displayRecipes(EmiStack.of(Items.OAK_PLANKS));
         if (!(mc.screen instanceof RecipeScreen recipes) || !(mc.screen instanceof IngredientOrderSnapshot snapshot))
             throw new IllegalStateException("native RecipeScreen/ingredient snapshot not installed");
+        var scenario = requireProof(mc, recipes.old).path();
         boolean unavailableCategorySeen = false, availableSeen = false, unavailableSeen = false;
         List<Map<String, Object>> categories = new ArrayList<>();
         transfer = null;
@@ -91,7 +103,7 @@ public final class EmiClientProbe {
                 hasAvailable |= available; availableSeen |= available; unavailableSeen |= !available;
                 if (!available && explicit == null) explicit = recipe;
                 if (available && transfer == null && recipe.getBackingRecipe() instanceof net.minecraft.world.item.crafting.CraftingRecipe
-                        && (separateContext || EmiRecipeFiller.getFirstValidHandler(recipe, recipes.old) != null)) transfer = recipe;
+                        && (scenario.separate() || EmiRecipeFiller.getFirstValidHandler(recipe, recipes.old) != null)) transfer = recipe;
                 rows.add(Map.of("recipe", String.valueOf(recipe.getId()), "available", available));
             }
             if (hasAvailable && unavailableCategorySeen) throw new IllegalStateException("unavailable-only category precedes ingredient-available native category");
@@ -143,13 +155,21 @@ public final class EmiClientProbe {
             "native_page", focus.betterCompat$pageIndex(), "native_category_index", focus.betterCompat$categoryIndex());
     }
     @SuppressWarnings({"rawtypes", "unchecked"})
-    public static Map<String, Object> fill(Minecraft mc, boolean separate) {
+    public static Map<String, Object> fill(Minecraft mc) {
         if (transfer == null || !(mc.screen instanceof RecipeScreen recipes)) throw new IllegalStateException("native ordering must select actual backing recipe before transfer");
         AbstractContainerScreen menu = recipes.old;
+        var scenario = requireProof(mc, menu).path();
         boolean result = EmiRecipeFiller.performFill(transfer, menu, EmiCraftContext.Type.FILL_BUTTON, EmiCraftContext.Destination.NONE, 1);
-        if (result == separate) throw new IllegalStateException("native transfer positive/unsupported separate-bag negative changed: " + result);
+        if (result != scenario.expectsTransfer()) throw new IllegalStateException("native transfer outcome for " + scenario.id() + " changed: " + result);
         return Map.of("native_fill_result", result, "backing_recipe", transfer.getBackingRecipe().getId().toString(),
             "screen_class", menu.getClass().getName(), "menu_class", menu.getMenu().getClass().getName(),
-            "destination", "NONE native fill only; no output pickup/input synthesis", "separate_unupgraded_backpack", separate);
+            "destination", "NONE native fill only; no output pickup/input synthesis", "separate_unupgraded_backpack", !scenario.expectsTransfer());
+    }
+    private static MenuProof requireProof(Minecraft mc, AbstractContainerScreen<?> screen) {
+        var proof = menuProof;
+        if (proof == null || screen == null || proof.player() != mc.player || proof.level() != mc.level
+                || proof.menu() != mc.player.containerMenu || proof.menu() != screen.getMenu())
+            throw new IllegalStateException("native EMI transfer lacks a validated path for this menu");
+        return proof;
     }
 }

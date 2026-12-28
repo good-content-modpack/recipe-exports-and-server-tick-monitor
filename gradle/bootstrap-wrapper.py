@@ -32,16 +32,38 @@ def fail(message):
     raise RuntimeError(message)
 
 
-def main():
-    root = Path(__file__).resolve().parent.parent
-    props = (root / 'gradle/wrapper/gradle-wrapper.properties').read_text()
-    match = re.search(r'^distributionUrl=https\\?://services\.gradle\.org/distributions/gradle-(8\.8|8\.5)-bin\.zip$', props, re.M)
-    if not match:
-        fail('Unsupported or changed Gradle distributionUrl; inspect the pinned wrapper version')
-    version = match.group(1)
-    expected_dist = re.search(r'^distributionSha256Sum=([0-9a-f]{64})$', props, re.M)
-    if not expected_dist or expected_dist.group(1) != DISTRIBUTIONS[version]:
-        fail('Changed/missing Gradle distribution SHA-256; fail closed')
+def wrapper_version(data):
+    # Canonical ASCII key=value syntax matches the Java wrapper's effective
+    # properties, without continuations or duplicate assignments.
+    props = {}
+    for number, line in enumerate(data.decode('ascii').replace('\r\n', '\n').split('\n'), 1):
+        if line == '' or re.fullmatch(r'[#!][ -~]*', line):
+            continue
+        row = re.fullmatch(r'([A-Za-z][A-Za-z0-9]*)=([!-~]+)', line)
+        if not row:
+            fail(f'Noncanonical Gradle wrapper property on line {number}')
+        key, value = row.groups()
+        if key in props:
+            fail(f'Duplicate Gradle wrapper property: {key}')
+        props[key] = value
+    for version, checksum in DISTRIBUTIONS.items():
+        if props == {
+            'distributionBase': 'GRADLE_USER_HOME',
+            'distributionPath': 'wrapper/dists',
+            'distributionSha256Sum': checksum,
+            'distributionUrl': rf'https\://services.gradle.org/distributions/gradle-{version}-bin.zip',
+            'networkTimeout': '10000',
+            'validateDistributionUrl': 'true',
+            'zipStoreBase': 'GRADLE_USER_HOME',
+            'zipStorePath': 'wrapper/dists',
+        }:
+            return version
+    fail('Gradle wrapper properties do not match a pinned distribution and canonical settings')
+
+
+def main(root=None):
+    root = Path(__file__).resolve().parent.parent if root is None else root
+    version = wrapper_version((root / 'gradle/wrapper/gradle-wrapper.properties').read_bytes())
     expected = WRAPPERS[version]
     output = root / 'gradle/wrapper/gradle-wrapper.jar'
     if output.exists() or output.is_symlink():

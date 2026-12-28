@@ -3,6 +3,7 @@ package com.goodcontent.runtimetestsupport.gameplay;
 import com.accbdd.complicated_bees.bees.Species;
 import com.accbdd.complicated_bees.block.entity.BeeNestBlockEntity;
 import com.accbdd.complicated_bees.block.entity.ApiaryBlockEntity;
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
 import com.goodcontent.visibleforaging.client.bees.ColonySwarms;
 import com.goodcontent.visibleforaging.compat.bees.ColonyActivity;
 import com.goodcontent.visibleforaging.config.SwarmConfig;
@@ -17,7 +18,8 @@ import java.util.Map;
 public final class ColonyClientProbe {
     private static final BlockPos POS = new BlockPos(1_000_008, 316, 1_000_000);
     private static String state, mode;
-    private static long startTick, creation, submission, requests, legacyCreation, tintedCreation;
+    private static long startTick, creation, submission, requests, legacyCreation, tintedCreation, armedAt;
+    private static Object ownerLevel, ownerPlayer;
     private static int density;
     private static ParticleStatus particles;
     private static boolean completed, colorWindow;
@@ -34,12 +36,14 @@ public final class ColonyClientProbe {
     public static Map<String, Object> start(Minecraft mc, String kind, String control) {
         if (state != null || !List.of("occupied-nest", "empty-nest", "active-apiary", "inactive-apiary").contains(kind)
                 || !List.of("normal", "reduced", "minimal", "disabled", "range", "dense", "unload").contains(control)) throw new IllegalStateException("invalid/overlapping native colony window");
-        state = kind; mode = control;
         density = SwarmConfig.DENSITY.get(); particles = mc.options.particles().get();
-        SwarmConfig.DENSITY.set(control.equals("disabled") ? 0 : control.equals("dense") ? 4 : 2);
-        mc.options.particles().set(control.equals("minimal") ? ParticleStatus.MINIMAL : control.equals("reduced") ? ParticleStatus.DECREASED : ParticleStatus.ALL);
-        startTick = -1; completed = false; colorWindow = false; expectedSpecies = null; expectedRgb = 0;
-        return Map.of("armed", true, "state", state, "control", mode);
+        state = kind; mode = control; ownerLevel = mc.level; ownerPlayer = mc.player; armedAt = System.nanoTime();
+        try {
+            SwarmConfig.DENSITY.set(control.equals("disabled") ? 0 : control.equals("dense") ? 4 : 2);
+            mc.options.particles().set(control.equals("minimal") ? ParticleStatus.MINIMAL : control.equals("reduced") ? ParticleStatus.DECREASED : ParticleStatus.ALL);
+            startTick = -1; completed = false; colorWindow = false; expectedSpecies = null; expectedRgb = 0;
+            return Map.of("armed", true, "state", state, "control", mode);
+        } catch (RuntimeException failure) { throw FixtureCleanup.attemptAll(failure, () -> abort(mc)); }
     }
     /** Additive native-color window; caller binds expected values to the independent server receipt. */
     public static Map<String, Object> startColor(Minecraft mc, String kind, String control, String speciesId, int rgb) {
@@ -64,6 +68,12 @@ public final class ColonyClientProbe {
     }
     public static Map<String, Object> observe(Minecraft mc) {
         if (state == null) throw new IllegalStateException("native colony observer unarmed");
+        try {
+            if (expired(mc)) throw new IllegalStateException("native colony window lost its player/level or exceeded 90-second budget");
+            return sample(mc);
+        } catch (RuntimeException failure) { throw FixtureCleanup.attemptAll(failure, () -> abort(mc)); }
+    }
+    private static Map<String, Object> sample(Minecraft mc) {
         boolean loaded = mc.level.hasChunkAt(POS);
         boolean occupied = false;
         if (mode.equals("unload")) {
@@ -112,7 +122,6 @@ public final class ColonyClientProbe {
                 throw new IllegalStateException("native colony engine positive/negative mismatch: " + state + "/" + mode + " created=" + created + " added=" + added + " requested=" + emitted);
             long maximum = 8 * (elapsed / 10 + 1); // Inclusive native ten-tick phase boundary.
             if (emitted > maximum || created > maximum || added > maximum) throw new IllegalStateException("native colony bounded emission window exceeded 8 per ten ticks");
-            completed = true;
             var result = new java.util.LinkedHashMap<String, Object>(Map.of("ready", true, "state", state, "control", mode, "native_occupied", occupied,
                 "native_ticks", elapsed, "engine_creations", created, "engine_submissions", added, "emission_requests", emitted,
                 "native_chunk_loaded", loaded, "visual_verdict", "PENDING_LLM_FRAMEBUFFER_REVIEW"));
@@ -126,12 +135,29 @@ public final class ColonyClientProbe {
                 result.put("cosmetic_color_known", appearance.known()); result.put("cosmetic_body_rgb", appearance.rgb());
                 result.put("native_color_agreement", mode.equals("unload") ? !appearance.known() : colorMismatch(mc) == null);
             }
+            completed = true;
             return result;
         }
     }
+    private static boolean expired(Minecraft mc) {
+        return mc.level != ownerLevel || mc.player != ownerPlayer || mc.getConnection() == null
+                || !mc.getConnection().getConnection().isConnected() || System.nanoTime() - armedAt >= 90_000_000_000L;
+    }
+    public static void tick(Minecraft mc) {
+        if (state != null && expired(mc)) abort(mc);
+    }
+    public static boolean abort(Minecraft mc) {
+        if (state == null) return false;
+        state = null; completed = false; ownerLevel = null; ownerPlayer = null;
+        var failure = FixtureCleanup.attemptAll(null, () -> SwarmConfig.DENSITY.set(density), () -> mc.options.particles().set(particles));
+        if (failure != null) throw failure;
+        return true;
+    }
     public static Map<String, Object> finish(Minecraft mc) {
-        if (state == null || !completed) throw new IllegalStateException("native colony window has not completed");
-        SwarmConfig.DENSITY.set(density); mc.options.particles().set(particles); state = null;
-        return Map.of("restored", true, "origin", "fixture-only native settings restored after actual framebuffer capture");
+        if (state == null) throw new IllegalStateException("native colony window is not active");
+        boolean qualified = completed && !expired(mc);
+        abort(mc);
+        if (!qualified) throw new IllegalStateException("native colony window did not complete before restore");
+        return Map.of("restored", true, "origin", "fixture-only native settings restored after observation; framebuffer acceptance remains separate");
     }
 }

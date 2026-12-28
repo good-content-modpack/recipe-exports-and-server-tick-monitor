@@ -310,7 +310,9 @@ class DiagnosticSupportBoundaryTest {
         assertWhaleReadOnly(pure);
         assertTrue(observer.contains("value = Dist.CLIENT"));
         assertTrue(observer.contains("event.phase != TickEvent.Phase.END"));
-        assertTrue(observer.contains("event.getLevel() != mc.level"));
+        assertTrue(observer.contains("if (!(event.getLevel() instanceof ClientLevel level)) return;"));
+        assertTrue(observer.contains("if (level != mc.level || !mc.isSameThread()) return;"));
+        assertTrue(observer.contains("if (!WhaleObservation.candidateJoin(state, configured, entity.getUUID().toString()) || !active(mc)) return;"));
         assertTrue(observer.contains("mc.level.getEntity(entity.getId()) == entity"));
         assertTrue(observer.contains("ClientPlayerNetworkEvent.LoggingOut"));
         assertTrue(observer.contains("mc.getConnection() != null && mc.getConnection().getConnection().isConnected()"));
@@ -320,6 +322,19 @@ class DiagnosticSupportBoundaryTest {
         for (String mutation : List.of("entity.setYRot(0);", "event.setCanceled(true);", "entity.discard();",
                 "connection.send(packet);", "Files.write(path, bytes);", "@Mixin(Entity.class)"))
             assertThrows(AssertionError.class, () -> assertWhaleReadOnly(observer + mutation));
+    }
+
+    @Test void remnantReadinessReleasesTheExactUnloadedLevelButNotItsReplayBudget() throws Exception {
+        String source = Files.readString(ROOT.resolve("gameplay/WorldHooksInteractionClientProbe.java"));
+        assertTrue(source.contains("levelUnloaded(net.minecraftforge.event.level.LevelEvent.Unload event)"));
+        assertTrue(source.contains("if (event.getLevel() == observedLevel) invalidate();"));
+        assertTrue(source.contains("logout(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event)"));
+        assertTrue(source.contains("if (observedLevel != null) invalidate();"));
+        String invalidate = source.substring(source.indexOf("private static void invalidate()"), source.indexOf("public static void levelUnloaded"));
+        for (String required : List.of("FRAMES.invalidate()", "observedLevel = null", "observedTarget = null", "observedSmoldering = false"))
+            assertTrue(invalidate.contains(required), required);
+        for (String durable : List.of("bound", "owner", "requests", "lastSequence", "startedNanos"))
+            assertFalse(invalidate.contains(durable), durable);
     }
 
     @Test void observersRemainNonCancellingAndStorageFree() throws Exception {

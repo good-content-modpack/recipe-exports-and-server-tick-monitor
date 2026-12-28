@@ -15,7 +15,9 @@ class DistantHorizonsMonitorTest {
         assertTrue(governor.status().distantGenerationBaseEnabled());
         assertFalse(governor.status().overrideActive());
         enabled.set(false);
-        for (int i = 0; i < 4; i++) governor.sample(20);
+        assertEquals(PerformanceGovernor.Transition.NONE, governor.sample(20));
+        assertEquals(PerformanceGovernor.Transition.NONE, governor.sample(20));
+        assertEquals(PerformanceGovernor.Transition.RECOVERED_WITHOUT_OVERRIDE, governor.sample(20));
         assertFalse(governor.status().budgetPaused());
         assertFalse(governor.status().distantGenerationBaseEnabled());
         assertEquals(PerformanceGovernor.Transition.PAUSE_SKIPPED, governor.sample(150));

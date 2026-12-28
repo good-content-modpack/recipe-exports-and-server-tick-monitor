@@ -1,12 +1,15 @@
 package com.goodcontent.runtimetestsupport;
 
+import com.goodcontent.runtimetestsupport.fixture.CampaignSaveContinuity;
 import com.goodcontent.runtimetestsupport.fixture.FixtureReceipt;
+import net.minecraft.nbt.CompoundTag;
 import com.google.gson.Gson;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.storage.LevelResource;
+import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.EventPriority;
@@ -27,7 +30,8 @@ public final class ObservedCampaignPresenceProbe {
     private static MinecraftServer owner;
     private static State state;
     private static Path bridge, checkpoint;
-    private static long previousNanos, previousTick;
+    private static Long previousNanos;
+    private static final String SAVE_ID = "bc_observed_campaign_save_identity";
     private static int visit;
     private static final long VISIT_NANOS = 900_000_000_000L;
     private static final int X = 1_000_000, Y = 316, Z = 1_000_000;
@@ -42,7 +46,33 @@ public final class ObservedCampaignPresenceProbe {
         boolean beforeFamiliar, halfFamiliar, resumeFamiliar, finalFamiliar, half, resumed, complete;
         int offline_ticks_counted = 0;
     }
+    private static final class SaveIdentity extends SavedData {
+        final UUID id;
+        SaveIdentity(UUID id) { this.id = id; }
+        static SaveIdentity load(CompoundTag tag) {
+            if (!tag.hasUUID("Id")) throw new IllegalArgumentException("invalid campaign saved identity");
+            return new SaveIdentity(tag.getUUID("Id"));
+        }
+        @Override public CompoundTag save(CompoundTag tag) { tag.putUUID("Id", id); return tag; }
+    }
     private ObservedCampaignPresenceProbe() {}
+
+    private static UUID saveIdentity(MinecraftServer server, Path world, boolean allowCreate) {
+        var marker = world.resolve("data").resolve(SAVE_ID + ".dat");
+        safe(marker);
+        var storage = server.overworld().getDataStorage();
+        if (Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) fail("campaign save identity is not a regular file");
+            var saved = storage.get(SaveIdentity::load, SAVE_ID);
+            if (saved == null) fail("campaign save identity cannot be loaded");
+            return saved.id;
+        }
+        if (!allowCreate) fail("native save has no campaign identity; cannot resume from a detached checkpoint");
+        var created = new SaveIdentity(UUID.randomUUID());
+        created.setDirty();
+        storage.set(SAVE_ID, created);
+        return created.id; // Written by the ordinary native SavedData save, not the measurement checkpoint.
+    }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public static void tick(TickEvent.ServerTickEvent event) throws Exception {
@@ -75,7 +105,7 @@ public final class ObservedCampaignPresenceProbe {
                 if (player == null || player.gameMode.getGameModeForPlayer() != GameType.SPECTATOR || inCore(player))
                     fail("arm before Survival entry and outside fresh core");
                 candidate = new State(); candidate.run = run; candidate.nonce = input.nonce; candidate.player = input.player;
-                candidate.world = world.toString(); candidate.worldIdentity = UUID.randomUUID().toString();
+                candidate.world = world.toString();
                 candidate.candidateClient = hashProperty("client_sha256"); candidate.candidateServer = hashProperty("server_sha256");
                 candidate.runtimeHash = hashProperty("runtime_sha256"); candidate.supportHash = hashProperty("support_sha256");
                 candidate.beforeFamiliar = familiar(server, candidate.player);
@@ -94,6 +124,8 @@ public final class ObservedCampaignPresenceProbe {
                         || !hashProperty("runtime_sha256").equals(candidate.runtimeHash)
                         || !hashProperty("support_sha256").equals(candidate.supportHash)) fail("invalid restart checkpoint");
                 canonical(candidate.worldIdentity);
+                CampaignSaveContinuity.resume(saveIdentity(server, world, false), UUID.fromString(candidate.worldIdentity),
+                        server.overworld().getGameTime(), candidate.lastNativeTick);
                 // Reconnect is deliberately later: offline intervals are never credited.
                 if (server.getPlayerList().getPlayer(UUID.fromString(candidate.player)) != null) fail("resume before reconnect");
                 candidate.resumeFamiliar = familiar(server, candidate.player);
@@ -101,9 +133,10 @@ public final class ObservedCampaignPresenceProbe {
                 candidate.resumed = true; candidateVisit = 2;
             }
             Files.move(request, requestBridge.resolve("observed-presence-" + input.action + "-" + input.nonce + ".consumed"));
+            if (candidateVisit == 1) candidate.worldIdentity = saveIdentity(server, world, true).toString();
             owner = server; state = candidate; visit = candidateVisit;
             bridge = requestBridge; checkpoint = resumeFile;
-            previousNanos = previousTick = 0;
+            previousNanos = null;
             persist(); publish(input.action);
         }
         if (state == null || state.complete) return;
@@ -111,11 +144,11 @@ public final class ObservedCampaignPresenceProbe {
         boolean eligible = player != null && player.isAlive() && player.connection != null && player.connection.connection.isConnected()
                 && player.gameMode.getGameModeForPlayer() == GameType.SURVIVAL
                 && player.serverLevel().dimension().equals(Level.OVERWORLD) && inCore(player);
-        if (!eligible) { previousNanos = 0; return; }
+        if (!eligible) { previousNanos = null; return; }
         long tick = server.overworld().getGameTime(), now = System.nanoTime();
-        long elapsed = previousNanos == 0 ? 0 : now - previousNanos;
-        if (elapsed < 0 || (previousNanos != 0 && tick != previousTick + 1)) fail("non-native tick progression");
-        previousNanos = now; previousTick = tick; state.lastNativeTick = tick;
+        long elapsed = previousNanos == null ? 0 : now - previousNanos;
+        if (elapsed < 0 || !CampaignSaveContinuity.nextTick(tick, state.lastNativeTick, previousNanos != null)) fail("non-native or replayed tick progression");
+        previousNanos = now; state.lastNativeTick = tick;
         if (visit == 1) {
             if (state.firstTicks == 0) { state.firstNativeStart = tick; state.firstMonotonicStart = now; }
             state.firstNativeEnd = tick; state.firstMonotonicEnd = now;
@@ -146,7 +179,7 @@ public final class ObservedCampaignPresenceProbe {
         try { persist(); publish("stopped"); }
         finally {
             owner = null; state = null; bridge = null; checkpoint = null;
-            previousNanos = previousTick = 0; visit = 0;
+            previousNanos = null; visit = 0;
         }
     }
     private static boolean inCore(ServerPlayer player) {

@@ -1,5 +1,7 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureObservationDeadline;
 import com.goodcontent.oc2rmachinecontrols.api.events.MachineOperationEvent;
 import com.goodcontent.oc2rwireless.api.WirelessMessageReceivedEvent;
 import com.goodcontent.oc2rwireless.api.WirelessOperators;
@@ -13,17 +15,23 @@ import li.cil.oc2.common.blockentity.ComputerBlockEntity;
 import li.cil.oc2.common.bus.CommonDeviceBusController;
 import li.cil.oc2.common.vm.AbstractVirtualMachine;
 import net.minecraft.core.*;
+import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.*;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.*;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.*;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.items.IItemHandler;
+import java.lang.ref.WeakReference;
 import java.util.*;
 import java.util.function.Consumer;
 
@@ -42,6 +50,9 @@ public final class NativeDeviceBusWorldProbe {
     public static final BlockPos HOST_A=new BlockPos(999904,316,999888), HOST_B=HOST_A.offset(0,0,12), RELAY=HOST_A.offset(0,0,6);
     private static final String CARD="oc2r_wireless:wireless_card";
     private static Session session;
+    private static Terminal terminal;
+    private record Terminal(WeakReference<MinecraftServer> server, Map<String,String> binding,
+                            UUID a, UUID b, Map<String,Object> report) {}
     private NativeDeviceBusWorldProbe() {}
     private static final class Host {
         final NativeSystemsFixture.Pose pose; final BlockPos pos;
@@ -53,7 +64,10 @@ public final class NativeDeviceBusWorldProbe {
         final Consumer<CommonDeviceBusController.DevicesChangedEvent> removed=e->removals+=e.devices().size();
         Host(ServerPlayer p,BlockPos q){pose=new NativeSystemsFixture.Pose(p);pose.park=q.offset(-5,0,-5);pos=q;}
         CommonDeviceBusController bus(){return vm.busController;}
-        void close(){if(vm!=null){bus().onAfterDeviceScan.remove(after);bus().onDevicesRemoved.remove(removed);}}
+        void close(){if(vm!=null){
+            var failure=FixtureCleanup.attemptAll(null,()->bus().onAfterDeviceScan.remove(after),()->bus().onDevicesRemoved.remove(removed));
+            if(failure!=null)throw failure;
+        }}
     }
     private static final class Session {
         final Host a,b; final Map<String,String> binding; final long wall=System.nanoTime(); final int tick;
@@ -61,14 +75,22 @@ public final class NativeDeviceBusWorldProbe {
         String phase="place_a"; int phaseTick,sequence,requests=1,matchTick=-1,scanBaseline,removedBaseline;
         long lastPoll; boolean closed,aborted,receiptValid=true; int machineEvents,receipts;
         BlockEntity stickerTile; Device oldSticker; Set<UUID> oldStickerIds=Set.of();
+        String cleanupFailure="", terminalReason=""; boolean restoredA,restoredB;
         Session(ServerPlayer p,ServerPlayer second,JsonObject in){a=new Host(p,HOST_A);b=new Host(second,HOST_B);binding=NativeSystemsFixture.binding(in,false);
             tick=p.server.getTickCount();phaseTick=tick;sequence=in.get("sequence").getAsInt();
             for(String k:List.of("native_distinct_owners","empty_card_and_cable_denial","native_card_transfer","installed_card_discovery",
                     "native_interface_discovery","current_bound_callbacks","native_host_wireless_conservation","external_automatic_invalidation","card_automatic_invalidation_b_unchanged"))checks.put(k,null);}
         void phase(String next){phase=next;phaseTick=a.pose.p.server.getTickCount();matchTick=-1;lastPoll=0;}
+        boolean expired(){return a.pose.p.server.getTickCount()-tick>3000||System.nanoTime()-wall>300_000_000_000L;}
     }
     public static Map<String,Object> run(ServerPlayer p,JsonObject in){
         NativeSystemsFixture.guard(p,in);String action=in.get("action").getAsString();NativeSystemsFixture.need(ACTIONS.contains(action),"unknown nativebus action");
+        var binding=NativeSystemsFixture.binding(in,false);
+        if(terminal!=null&&terminal.server.get()==p.server){
+            NativeSystemsFixture.need(terminal.binding.equals(binding)&&(p.getUUID().equals(terminal.a)||p.getUUID().equals(terminal.b))
+                    &&(action.equals("nativebus-observe")||action.equals("nativebus-abort")),"nativebus episode already closed");
+            return terminal.report;
+        }
         if(action.equals("nativebus-start")){
             NativeSystemsFixture.need(session==null&&p.getGameProfile().getName().equals("SmokeClient1"),"one nativebus episode, started by actual A only");
             ServerPlayer b=p.server.getPlayerList().getPlayerByName("SmokeClient2");NativeSystemsFixture.need(b!=null&&b!=p&&!b.getUUID().equals(p.getUUID()),"actual distinct connected SmokeClient2 required");
@@ -76,20 +98,24 @@ public final class NativeDeviceBusWorldProbe {
             session=new Session(p,b,in);return report(session,true);
         }
         Session s=session;NativeSystemsFixture.need(s!=null&&!s.closed,"no active nativebus session");
-        NativeSystemsFixture.need(s.binding.equals(NativeSystemsFixture.binding(in,false)),"nativebus candidate/run/nonce drift");
-        NativeSystemsFixture.live(s.a.pose.p);NativeSystemsFixture.live(s.b.pose.p);
+        NativeSystemsFixture.need(s.binding.equals(binding),"nativebus candidate/run/nonce drift");
         NativeSystemsFixture.need(p==s.a.pose.p||p==s.b.pose.p,"nativebus wrong native actor");
         int sequence=in.get("sequence").getAsInt();NativeSystemsFixture.need(sequence>s.sequence,"nativebus replay");s.sequence=sequence;
-        boolean abort=action.equals("nativebus-abort");
-        if(!abort)NativeSystemsFixture.need(++s.requests<=512&&p.server.getTickCount()-s.tick<=3000&&System.nanoTime()-s.wall<=300_000_000_000L,"nativebus finite workload budget exceeded");
+        if(action.equals("nativebus-abort"))return finish(s,true,"parent abort");
+        NativeSystemsFixture.live(s.a.pose.p);NativeSystemsFixture.live(s.b.pose.p);
+        if(++s.requests>512||s.expired())return finish(s,true,"nativebus finite workload budget exceeded");
         if(action.equals("nativebus-observe")){
             actor(p,s.a);NativeSystemsFixture.need(s.phase.startsWith("wait_"),"not in nativebus observation phase");
             long now=System.nanoTime();NativeSystemsFixture.need(s.lastPoll==0||now-s.lastPoll>=1_000_000_000L,"nativebus observe profile requires <=1Hz parent polling");s.lastPoll=now;
-            boolean matched=observe(s);int tick=p.server.getTickCount();
+            int tick=p.server.getTickCount();
+            int elapsed=tick-s.phaseTick;
+            boolean matched=elapsed<=420&&observe(s);
             if(!matched)s.matchTick=-1;else if(s.matchTick<0)s.matchTick=tick;
-            if(matched&&tick>s.matchTick){qualify(s);return report(s,true);}
-            if(tick-s.phaseTick>=420){record(s,key(s.phase),false,Map.of("timeout_actual_ticks",tick-s.phaseTick,"a",snapshot(s.a),"b",snapshot(s.b)));s.phase("failed");return report(s,true);}
-            return report(s,false);
+            switch(FixtureObservationDeadline.evaluate(elapsed,420,matched&&tick>s.matchTick)){
+                case MATCHED->{qualify(s);return report(s,true);}
+                case EXPIRED->{record(s,key(s.phase),false,Map.of("timeout_actual_ticks",elapsed,"a",snapshot(s.a),"b",snapshot(s.b)));s.phase("failed");return report(s,true);}
+                default->{return report(s,false);}
+            }
         }
         switch(action){
             case "nativebus-place-a"->{actor(p,s.a);phase(s,"place_a");placeHost(s.a,true);s.stickerTile=p.serverLevel().getBlockEntity(s.a.sticker);s.phase("place_b");}
@@ -105,8 +131,7 @@ public final class NativeDeviceBusWorldProbe {
             case "nativebus-remove-card-a"->{actor(p,s.a);phase(s,"removed");s.scanBaseline=s.a.scans;s.removedBaseline=s.a.removals;
                 removeCard(s.a);s.phase("wait_card_removed");}
             case "nativebus-finish"->{actor(p,s.a);phase(s,"done");NativeSystemsFixture.need(in.has("capture_complete")&&in.get("capture_complete").getAsBoolean(),"parent capture acknowledgement required before restoring poses");
-                NativeSystemsFixture.need(ready(s.a)&&ready(s.b)&&owners(s)&&bStable(s)&&motorStable(s.a)&&count(s.a,"wireless_card")==0&&count(s.a,"create_sticker")==0&&Collections.disjoint(allIds(s.a),s.a.cardIds)&&Collections.disjoint(allIds(s.a),s.oldStickerIds),"nativebus final composition drift; no pass or repair");close(s,false);}
-            case "nativebus-abort"->close(s,true);
+                NativeSystemsFixture.need(ready(s.a)&&ready(s.b)&&owners(s)&&bStable(s)&&motorStable(s.a)&&count(s.a,"wireless_card")==0&&count(s.a,"create_sticker")==0&&Collections.disjoint(allIds(s.a),s.a.cardIds)&&Collections.disjoint(allIds(s.a),s.oldStickerIds),"nativebus final composition drift; no pass or repair");return finish(s,false,"");}
             default->throw new IllegalStateException("unexpected nativebus action");
         }
         return report(s,true);
@@ -186,7 +211,7 @@ public final class NativeDeviceBusWorldProbe {
             case "wait_bound"->s.a.scans>s.scanBaseline&&count(s.a,"create_sticker")==1&&count(s.a,"create_creative_motor")==1&&count(s.a,"wireless_card")==1&&count(s.b,"wireless_card")==1;
             case "wait_removed"->s.a.scans>s.scanBaseline&&s.a.removals>s.removedBaseline&&s.a.pose.p.serverLevel().getBlockState(s.a.sticker).isAir()
                     &&s.a.bus().getDevices().stream().noneMatch(d->d==s.oldSticker)&&count(s.a,"create_sticker")==0&&Collections.disjoint(allIds(s.a),s.oldStickerIds)
-                    &&motorStable(s.a)&&current(s.a,"wireless_card")==s.a.card&&ids(s.a,s.a.card).equals(s.a.cardIds)&&bStable(s);
+                    &&motorStable(s.a)&&matchesDevice(s.a,"wireless_card",s.a.card,s.a.cardIds)&&bStable(s);
             case "wait_card_removed"->s.a.scans>s.scanBaseline&&s.a.removals>s.removedBaseline&&s.a.cards.getStackInSlot(s.a.slot).isEmpty()&&count(s.a,"wireless_card")==0
                     &&Collections.disjoint(allIds(s.a),s.a.cardIds)&&motorStable(s.a)&&bStable(s);
             default->false;
@@ -228,8 +253,13 @@ public final class NativeDeviceBusWorldProbe {
     private static boolean owners(Session s){return ownerMatches(s.a)&&ownerMatches(s.b)&&s.a.computer!=s.b.computer&&!s.a.pose.p.getUUID().equals(s.b.pose.p.getUUID());}
     private static boolean ownerMatches(Host h){return h.computer!=null&&h.computer.getPersistentData().hasUUID(WirelessOperators.KEY)&&h.computer.getPersistentData().getUUID(WirelessOperators.KEY).equals(h.pose.p.getUUID());}
     private static String owner(Host h){return h.computer.getPersistentData().hasUUID(WirelessOperators.KEY)?h.computer.getPersistentData().getUUID(WirelessOperators.KEY).toString():"MISSING";}
-    private static boolean motorStable(Host h){return count(h,"create_creative_motor")==1&&current(h,"create_creative_motor")==h.motorDevice&&ids(h,h.motorDevice).equals(h.motorIds);}
-    private static boolean bStable(Session s){return current(s.b,"wireless_card")==s.b.card&&ids(s.b,s.b.card).equals(s.b.cardIds)
+    private static boolean motorStable(Host h){return matchesDevice(h,"create_creative_motor",h.motorDevice,h.motorIds);}
+    private static boolean matchesDevice(Host h,String type,RPCDevice expected,Set<UUID> expectedIds){
+        return expected!=null&&!expectedIds.isEmpty()&&count(h,type)==1
+                &&h.bus().getDevices().stream().anyMatch(d->d==expected&&expected.getTypeNames().contains(type))
+                &&ids(h,expected).equals(expectedIds);
+    }
+    private static boolean bStable(Session s){return matchesDevice(s.b,"wireless_card",s.b.card,s.b.cardIds)
             &&s.b.cards.getStackInSlot(s.b.slot).is(NativeSystemsFixture.item(CARD).getItem())&&s.b.cards.getStackInSlot(s.b.slot).getCount()==1
             &&ownerMatches(s.b)&&count(s.b,"create_sticker")==0;}
     private static int count(Host h,String type){int n=0;for(Device d:h.bus().getDevices())if(d instanceof RPCDevice rpc&&rpc.getTypeNames().contains(type))n++;return n;}
@@ -246,14 +276,53 @@ public final class NativeDeviceBusWorldProbe {
     private static void actor(ServerPlayer p,Host h){NativeSystemsFixture.need(p==h.pose.p,"wrong native actor for nativebus phase");}
     private static void phase(Session s,String phase){NativeSystemsFixture.need(s.phase.equals(phase),"expected nativebus "+phase+", actual "+s.phase);}
     private static void record(Session s,String key,boolean passed,Map<String,Object> detail){Boolean previous=s.checks.get(key);s.checks.put(key,previous==null?passed:previous&&passed);Map<String,Object> row=new LinkedHashMap<>(detail);row.put("case",key);row.put("passed",passed);row.put("tick",s.a.pose.p.server.getTickCount());s.evidence.add(row);}
-    private static void close(Session s,boolean aborted){s.aborted=aborted;s.a.close();s.b.close();s.a.pose.restore();s.b.pose.restore();s.closed=true;}
+    @SubscribeEvent public static void tick(TickEvent.ServerTickEvent e){
+        Session s=session;
+        if(s!=null&&e.phase==TickEvent.Phase.END&&e.getServer()==s.a.pose.p.server&&s.expired())
+            finish(s,true,"nativebus episode expired without finish");
+    }
+    @SubscribeEvent public static void stopping(ServerStoppingEvent e){
+        try{
+            if(session!=null&&session.a.pose.p.server==e.getServer())finish(session,true,"server stopping");
+        }finally{
+            if(terminal!=null&&terminal.server.get()==e.getServer())terminal=null;
+        }
+    }
+    private static Map<String,Object> finish(Session s,boolean aborted,String reason){
+        s.terminalReason=reason;
+        try{
+            close(s,aborted);
+            var report=terminalReport(s);
+            // No live actors, VMs, listeners or world objects in the retained result.
+            terminal=new Terminal(new WeakReference<>(s.a.pose.p.server),s.binding,s.a.pose.p.getUUID(),s.b.pose.p.getUUID(),report);
+            return report;
+        }finally{session=null;}
+    }
+    private static Map<String,Object> terminalReport(Session s){
+        try{return report(s,true);}
+        catch(RuntimeException unavailable){return Map.of("ready",true,"passed",false,"complete",false,"closed",true,
+                "candidate_binding",s.binding,"failure","terminal device snapshot unavailable: "+unavailable);}
+    }
+    private static void close(Session s,boolean aborted){
+        s.aborted=aborted;s.closed=true;
+        if(aborted)s.phase("aborted");
+        var failure=FixtureCleanup.attemptAll(null,s.a::close,s.b::close,
+                ()->s.restoredA=s.a.pose.restoreIfEligible(),()->s.restoredB=s.b.pose.restoreIfEligible());
+        if(failure!=null)s.cleanupFailure=failure+" (suppressed: "+Arrays.toString(failure.getSuppressed())+")";
+        if(!aborted&&(!s.restoredA||!s.restoredB||failure!=null))s.aborted=true;
+    }
     private static Map<String,Object> report(Session s,boolean ready){Map<String,Object> out=new LinkedHashMap<>();boolean all=s.checks.values().stream().allMatch(Boolean.TRUE::equals);
-        out.put("ready",ready);out.put("passed",ready&&all&&!s.aborted);out.put("complete",s.closed&&!s.aborted&&all);out.put("closed",s.closed);out.put("phase",s.phase);out.put("checks",new LinkedHashMap<>(s.checks));out.put("observations",List.copyOf(s.evidence));out.put("candidate_binding",s.binding);
+        boolean complete=s.closed&&!s.aborted&&all;
+        out.put("ready",ready);out.put("passed",ready&&complete);out.put("complete",complete);out.put("closed",s.closed);out.put("phase",s.phase);out.put("checks",new LinkedHashMap<>(s.checks));out.put("observations",List.copyOf(s.evidence));out.put("candidate_binding",s.binding);
         out.put("actors",Map.of("a",s.a.pose.p.getUUID().toString(),"b",s.b.pose.p.getUUID().toString()));out.put("server_tick",s.a.pose.p.server.getTickCount());out.put("phase_elapsed_ticks",s.a.pose.p.server.getTickCount()-s.phaseTick);out.put("requests",s.requests);
-        out.put("a",snapshot(s.a));out.put("b",snapshot(s.b));out.put("poll_profile",Map.of("minimum_observe_interval_ms",1000,"phase_tick_limit",420,"episode_tick_limit",3000,"wall_seconds",300,"requests",512));
+        out.put("poll_profile",Map.of("minimum_observe_interval_ms",1000,"phase_tick_limit",420,"episode_tick_limit",3000,"wall_seconds",300,"requests",512));
         out.put("phase_passed",ready&&s.checks.values().stream().noneMatch(Boolean.FALSE::equals)&&!s.aborted);
-        out.put("b_card_slots_before",s.b.installedSlots);out.put("b_card_slots_current",s.b.cards==null?List.of():slots(s.b.cards));
-        out.put("b_full_card_payload_unchanged_observation_only",s.b.cards!=null&&s.b.installedSlots.equals(slots(s.b.cards)));
+        if(!s.aborted){
+            out.put("a",snapshot(s.a));out.put("b",snapshot(s.b));
+            out.put("b_card_slots_before",s.b.installedSlots);out.put("b_card_slots_current",s.b.cards==null?List.of():slots(s.b.cards));
+            out.put("b_full_card_payload_unchanged_observation_only",s.b.cards!=null&&s.b.installedSlots.equals(slots(s.b.cards)));
+        }
+        if(s.closed){out.put("restored_poses",Map.of("a",s.restoredA,"b",s.restoredB));out.put("cleanup_failure",s.cleanupFailure);out.put("terminal_reason",s.terminalReason);}
         out.put("scope","Installed native cards and actual physical bus discovery/ownership/invalidation plus explicit current-bound RPCMethod callbacks. Native game-mode fixture bypasses packet aim/reach and mining-duration validation. NOT guest CPU/UART/RPC wire/installed program/render proof; retained cached-device behavior is out of contract, not a demonstrated product bug. No world cleanup or inventory/rootNBT restoration.");return out;}
     private static Object invoke(RPCDevice device,String method,Object... values){
         Session s=session;NativeSystemsFixture.need(s!=null&&!s.closed&&owners(s),"native callback host ownership/session invalid");
@@ -275,9 +344,30 @@ final class NativeSystemsFixture {
     static final class Pose {
         final ServerPlayer p; final ServerLevel level; final Vec3 origin; final float yaw,pitch; final int selected,work;
         final Set<BlockPos> owned=new HashSet<>(),stones=new HashSet<>();
+        Map<BlockPos,WrittenCell> setupWrites;
         BlockPos park;
+        record WrittenCell(BlockPos pos,BlockState state,BlockEntity blockEntity) {}
+        void recordSetupWrite(BlockPos pos){
+            if(setupWrites!=null)setupWrites.put(pos.immutable(),new WrittenCell(pos.immutable(),level.getBlockState(pos),level.getBlockEntity(pos)));
+        }
+        void rollbackSetup(WrittenCell cell){
+            if(!level.hasChunkAt(cell.pos)||level.getBlockState(cell.pos)!=cell.state||level.getBlockEntity(cell.pos)!=cell.blockEntity)
+                throw new IllegalStateException("setup rollback ownership drift at "+cell.pos);
+            need(level.removeBlock(cell.pos,false),"setup rollback failed at "+cell.pos);
+        }
         Pose(ServerPlayer p){this.p=p;level=p.serverLevel();origin=p.position();yaw=p.getYRot();pitch=p.getXRot();selected=p.getInventory().selected;int slot=-1;for(int i=0;i<9;i++)if(p.getInventory().getItem(i).isEmpty()){slot=i;break;}need(slot>=0,"empty authored-fixture hotbar slot required; no foreign inventory moves");work=slot;}
-        void restore(){need(p.serverLevel()==level,"restore dimension drift");p.getInventory().selected=selected;p.teleportTo(level,origin.x,origin.y,origin.z,yaw,pitch);}
+        boolean restoreIfEligible(){
+            if(p.serverLevel()!=level || !p.isAlive() || !p.server.isSameThread() || p.connection==null
+                    || p.server.getPlayerList().getPlayer(p.getUUID())!=p || p.hasDisconnected())return false;
+            restore();return true;
+        }
+        void restore(){need(p.serverLevel()==level,"restore dimension drift");select(selected);p.teleportTo(level,origin.x,origin.y,origin.z,yaw,pitch);}
+        void select(int slot){
+            if(p.getInventory().selected==slot)return;
+            p.getInventory().selected=slot;
+            p.connection.send(new ClientboundSetCarriedItemPacket(slot));
+        }
+        void selectEmptyWork(){need(p.getInventory().getItem(work).isEmpty(),"foreign authored work slot");select(work);}
     }
     static void need(boolean ok,String why){if(!ok)throw new IllegalStateException(why);}
     static void live(ServerPlayer p){need(p.server.isSameThread()&&p.connection!=null&&p.server.getPlayerList().getPlayer(p.getUUID())==p&&!(p instanceof net.minecraftforge.common.util.FakePlayer),"actual connected server-thread player required");
@@ -291,13 +381,13 @@ final class NativeSystemsFixture {
     static ItemStack item(String name){var i=net.minecraftforge.registries.ForgeRegistries.ITEMS.getValue(new net.minecraft.resources.ResourceLocation(name));need(i!=null&&i!=Items.AIR,"native item absent "+name);return new ItemStack(i);}
     static String block(ServerLevel l,BlockPos q){return String.valueOf(net.minecraftforge.registries.ForgeRegistries.BLOCKS.getKey(l.getBlockState(q).getBlock()));}
     static List<Integer> xyz(BlockPos q){return List.of(q.getX(),q.getY(),q.getZ());}
-    static void give(Pose pose,ItemStack stack){pose.p.getInventory().selected=pose.work;need(pose.p.getMainHandItem().isEmpty(),"foreign authored work slot");pose.p.setItemInHand(InteractionHand.MAIN_HAND,stack);}
+    static void give(Pose pose,ItemStack stack){pose.selectEmptyWork();pose.p.setItemInHand(InteractionHand.MAIN_HAND,stack);}
     static void near(Pose p,BlockPos q,boolean vertical){bounds(q);BlockPos feet=p.park==null?q.offset(0,0,3):p.park;pedestal(p,feet);p.p.teleportTo(p.level,feet.getX()+.5,feet.getY(),feet.getZ()+.5,-90,vertical?90:0);}
     static void pedestal(Pose p,BlockPos feet){bounds(feet);for(BlockPos q:List.of(feet,feet.above()))need(p.level.hasChunkAt(q)&&p.level.getBlockState(q).isAir(),"foreign camera headroom "+q);stone(p,feet.below());}
-    static void stone(Pose p,BlockPos q){bounds(q);need(p.level.hasChunkAt(q),"unloaded authored support");if(p.level.getBlockState(q).isAir()){need(p.level.setBlock(q,Blocks.STONE.defaultBlockState(),3),"authored support failed");p.owned.add(q.immutable());p.stones.add(q.immutable());}else need(p.level.getBlockState(q).is(Blocks.STONE)||p.owned.contains(q),"foreign authored support "+q);}
-    static void place(Pose p,BlockPos q,String item,boolean vertical){bounds(q);need(p.level.hasChunkAt(q)&&p.level.getBlockState(q).isAir(),"foreign native placement "+q);stone(p,q.below());useAuthored(p,q.below(),Direction.UP,item,vertical);need(block(p.level,q).equals(item),"native Survival placement rejected "+item);p.owned.add(q.immutable());}
+    static void stone(Pose p,BlockPos q){bounds(q);need(p.level.hasChunkAt(q),"unloaded authored support");if(p.level.getBlockState(q).isAir()){need(p.level.setBlock(q,Blocks.STONE.defaultBlockState(),3),"authored support failed");p.owned.add(q.immutable());p.stones.add(q.immutable());p.recordSetupWrite(q);}else need(p.level.getBlockState(q).is(Blocks.STONE)||p.owned.contains(q),"foreign authored support "+q);}
+    static void place(Pose p,BlockPos q,String item,boolean vertical){bounds(q);need(p.level.hasChunkAt(q)&&p.level.getBlockState(q).isAir(),"foreign native placement "+q);stone(p,q.below());useAuthored(p,q.below(),Direction.UP,item,vertical);need(block(p.level,q).equals(item),"native Survival placement rejected "+item);p.owned.add(q.immutable());p.recordSetupWrite(q);}
     static void useAuthored(Pose p,BlockPos clicked,Direction face,String name,boolean vertical){near(p,clicked,vertical);give(p,item(name));boolean sneak=p.p.isShiftKeyDown();p.p.setShiftKeyDown(true);try{
         var result=p.p.gameMode.useItemOn(p.p,p.level,p.p.getMainHandItem(),InteractionHand.MAIN_HAND,new BlockHitResult(Vec3.atCenterOf(clicked).add(face.getStepX()*.499,face.getStepY()*.499,face.getStepZ()*.499),face,clicked,false));need(result.consumesAction()&&p.p.getMainHandItem().isEmpty(),"native authored item use/payment rejected "+name);
         }finally{p.p.setShiftKeyDown(sneak);}}
-    static void breakOwned(Pose p,BlockPos q,String expected){need(p.owned.contains(q)&&block(p.level,q).equals(expected),"foreign native break target "+q);near(p,q,false);need(p.p.gameMode.destroyBlock(q)&&p.level.getBlockState(q).isAir(),"native owned break rejected");p.owned.remove(q);p.stones.remove(q);}
+    static void breakOwned(Pose p,BlockPos q,String expected){need(p.owned.contains(q)&&block(p.level,q).equals(expected),"foreign native break target "+q);near(p,q,false);need(p.p.gameMode.destroyBlock(q)&&p.level.getBlockState(q).isAir(),"native owned break rejected");p.owned.remove(q);p.stones.remove(q);if(p.setupWrites!=null)p.setupWrites.remove(q);}
 }

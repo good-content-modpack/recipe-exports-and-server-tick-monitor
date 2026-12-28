@@ -60,8 +60,9 @@ public final class PerformanceGovernorPolicy {
     ) {
         public Settings {
             if (sampleWindowTicks < 1 || recoveryTicks < 1) throw new IllegalArgumentException("tick counts must be positive");
-            if (resumeP95Ms < 0.0D || pauseP95Ms < resumeP95Ms || spikePauseMs < pauseP95Ms) {
-                throw new IllegalArgumentException("thresholds must satisfy 0 <= resume <= pause <= spike");
+            if (!Double.isFinite(resumeP95Ms) || !Double.isFinite(pauseP95Ms) || !Double.isFinite(spikePauseMs)
+                    || resumeP95Ms < 0.0D || pauseP95Ms < resumeP95Ms || spikePauseMs < pauseP95Ms) {
+                throw new IllegalArgumentException("finite thresholds must satisfy 0 <= resume <= pause <= spike");
             }
         }
     }

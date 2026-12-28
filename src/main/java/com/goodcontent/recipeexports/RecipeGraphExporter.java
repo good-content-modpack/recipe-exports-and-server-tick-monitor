@@ -1,7 +1,5 @@
 package com.goodcontent.recipeexports;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -30,7 +28,6 @@ import net.minecraftforge.registries.ForgeRegistries;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -40,9 +37,11 @@ import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 public final class RecipeGraphExporter {
-    private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final String GRAPH_SCHEMA = "bc.recipe_graph.v3";
     private static final String REGISTRY_SCHEMA = "bc.registries.v2";
     private static final String TAG_SCHEMA = "bc.tags.v2";
@@ -56,26 +55,54 @@ public final class RecipeGraphExporter {
     private RecipeGraphExporter() {}
 
     /** Server-only registry query; deliberately does not traverse recipes or run the full snapshot. */
-    public static Path dumpEdible(MinecraftServer server) throws java.io.IOException {
+    public static EdibleDump dumpEdible(MinecraftServer server) throws java.io.IOException {
         Path output = server.getServerDirectory().toPath().resolve("generated/runtime-dumps/edible-items.json").normalize();
         String generatedAt = Instant.now().toString();
         JsonObject document = envelope("bc.edible_items.v1",
-                shortHash(generatedAt + "\n" + server.getWorldData().getLevelName()), generatedAt, server);
-        JsonObject items = new JsonObject();
-        BuiltInRegistries.ITEM.keySet().stream().sorted(Comparator.comparing(ResourceLocation::toString)).forEach(key -> {
-            Item item = BuiltInRegistries.ITEM.get(key);
-            FoodProperties food = item.getFoodProperties(new ItemStack(item), null);
-            if (food != null) items.add(key.toString(), foodPropertiesRow(food));
-        });
+                shortHash(generatedAt + "\n" + server.getWorldData().getLevelName()), generatedAt, server, "edible");
+        JsonArray issues = new JsonArray();
+        JsonObject items = sampleFood(BuiltInRegistries.ITEM.keySet(),
+                key -> lookupFood(BuiltInRegistries.ITEM.get(key)), issues);
         document.add("items", items);
         document.addProperty("item_count", items.size());
-        document.addProperty("evidence_mode", "live_registered_item_default_stack_food_properties");
+        finishSurface(document, "live_registered_item_default_stack_food_properties", issues);
         document.addProperty("limitation", "Default-stack food properties do not cover every contextual food variant or drink.");
         Files.createDirectories(output.getParent());
-        Path temporary = output.resolveSibling(output.getFileName() + ".tmp");
-        Files.writeString(temporary, GSON.toJson(document) + "\n", StandardCharsets.UTF_8);
-        Files.move(temporary, output, StandardCopyOption.REPLACE_EXISTING);
-        return output;
+        RuntimeSnapshotWriter.writeAtomic(output, document);
+        return new EdibleDump(output, issues.size());
+    }
+
+    public record EdibleDump(Path path, int errors) {}
+
+    private static JsonObject lookupFood(Item item) {
+        FoodProperties food = item.getFoodProperties(new ItemStack(item), null);
+        return food == null ? null : foodPropertiesRow(food);
+    }
+
+    static <T> JsonObject sampleFood(Iterable<T> keys, Function<T, JsonObject> lookup, JsonArray issues) {
+        JsonObject items = new JsonObject();
+        for (T key : java.util.stream.StreamSupport.stream(keys.spliterator(), false)
+                .sorted(Comparator.comparing(Object::toString)).toList()) {
+            JsonObject food = guardedFood(key.toString(), () -> lookup.apply(key), issues);
+            if (food != null) items.add(key.toString(), food);
+        }
+        return items;
+    }
+
+    static JsonObject guardedFood(String key, Supplier<JsonObject> lookup, JsonArray issues) {
+        try {
+            return lookup.get();
+        } catch (RuntimeException | LinkageError error) {
+            registryIssue(key, error, issues);
+            return null;
+        }
+    }
+
+    private static void registryIssue(String key, Throwable error, JsonArray issues) {
+        JsonObject issue = new JsonObject();
+        issue.addProperty("id", key);
+        issue.addProperty("error", describe(error));
+        issues.add(issue);
     }
 
     public static DumpResult dump(MinecraftServer server) {
@@ -85,14 +112,15 @@ public final class RecipeGraphExporter {
         try {
             Files.createDirectories(output);
             List<Recipe<?>> recipes = new ArrayList<>(server.getRecipeManager().getRecipes());
-            recipes.sort(Comparator.comparing(recipe -> recipe.getId().toString()));
+            var access = server.registryAccess();
+            List<RecipeExport> exports = guardedRecipes(recipes,
+                    recipe -> recipe.getId().toString(), (recipe, id) -> exportRecipe(recipe, id, access));
 
             JsonArray recipeRows = new JsonArray();
             Map<String, int[]> coverage = new LinkedHashMap<>();
             int partial = 0;
             int errors = 0;
-            for (Recipe<?> recipe : recipes) {
-                RecipeExport exported = exportRecipe(recipe, server.registryAccess());
+            for (RecipeExport exported : exports) {
                 recipeRows.add(exported.row());
                 int[] counts = coverage.computeIfAbsent(exported.type(), ignored -> new int[3]);
                 counts[0]++;
@@ -118,14 +146,14 @@ public final class RecipeGraphExporter {
             graph.add("recipes", recipeRows);
 
             JsonObject registries = envelope(REGISTRY_SCHEMA, snapshotId, generatedAt, server);
-            registries.add("items", registryRows(BuiltInRegistries.ITEM));
-            registries.add("blocks", registryRows(BuiltInRegistries.BLOCK));
-            registries.add("fluids", registryRows(BuiltInRegistries.FLUID));
-            registries.add("entities", registryRows(BuiltInRegistries.ENTITY_TYPE));
-            markExactSnapshot(registries, "live_registry_snapshot");
+            JsonArray registryIssues = new JsonArray();
+            registries.add("items", registryRows(BuiltInRegistries.ITEM, registryIssues));
+            registries.add("blocks", registryRows(BuiltInRegistries.BLOCK, registryIssues));
+            registries.add("fluids", registryRows(BuiltInRegistries.FLUID, registryIssues));
+            registries.add("entities", registryRows(BuiltInRegistries.ENTITY_TYPE, registryIssues));
+            finishSurface(registries, "live_registry_snapshot", registryIssues);
 
             JsonObject tags = envelope(TAG_SCHEMA, snapshotId, generatedAt, server);
-            RegistryAccess access = server.registryAccess();
             tags.add("item_tags", tagRows(access.registryOrThrow(net.minecraft.core.registries.Registries.ITEM)));
             tags.add("block_tags", tagRows(access.registryOrThrow(net.minecraft.core.registries.Registries.BLOCK)));
             tags.add("fluid_tags", tagRows(access.registryOrThrow(net.minecraft.core.registries.Registries.FLUID)));
@@ -162,7 +190,7 @@ public final class RecipeGraphExporter {
                     + trades.get("error_count").getAsInt()
                     + worldgen.get("error_count").getAsInt()
                     + dimensions.get("error_count").getAsInt()
-                    + lighting.get("error_count").getAsInt();
+                    + lighting.get("error_count").getAsInt() + registryIssues.size();
             boolean complete = isComplete(partial, errors, runtimeEvidenceErrors)
                     && loot.get("complete").getAsBoolean()
                     && trades.get("sample_contract_complete").getAsBoolean()
@@ -180,7 +208,7 @@ public final class RecipeGraphExporter {
             completion.addProperty("evidence_state", complete ? "complete" : "incomplete");
             JsonObject surfaces = new JsonObject();
             surfaces.add("recipes", surface("exact", graph.get("complete").getAsBoolean(), false));
-            surfaces.add("registries", surface("exact", true, false));
+            surfaces.add("registries", surface("exact", registryIssues.isEmpty(), false));
             surfaces.add("tags", surface("exact", true, false));
             surfaces.add("mods", surface("exact", true, false));
             surfaces.add("loot", surface("exact_loaded_tables", loot.get("complete").getAsBoolean(), false));
@@ -203,6 +231,13 @@ public final class RecipeGraphExporter {
         source.entrySet().forEach(entry -> target.add(entry.getKey(), entry.getValue()));
     }
 
+    private static void finishSurface(JsonObject target, String mode, JsonArray issues) {
+        target.addProperty("evidence_mode", mode);
+        target.addProperty("complete", issues.isEmpty());
+        target.addProperty("error_count", issues.size());
+        target.add("issues", issues);
+    }
+
     private static void markExactSnapshot(JsonObject target, String mode) {
         target.addProperty("evidence_mode", mode);
         target.addProperty("complete", true);
@@ -221,12 +256,51 @@ public final class RecipeGraphExporter {
         return partial == 0 && errors == 0 && runtimeEvidenceErrors == 0;
     }
 
-    private static RecipeExport exportRecipe(Recipe<?> recipe, RegistryAccess access) {
+    static <T> List<RecipeExport> guardedRecipes(List<T> recipes, Function<T, String> identify,
+                                                BiFunction<T, String, RecipeExport> export) {
+        List<IdentifiedRecipe<T>> ordered = new ArrayList<>();
+        List<RecipeExport> rows = new ArrayList<>();
+        for (T recipe : recipes) {
+            try {
+                String id = java.util.Objects.requireNonNull(identify.apply(recipe), "missing recipe id");
+                ordered.add(new IdentifiedRecipe<>(id, recipe));
+            } catch (RuntimeException | LinkageError error) {
+                rows.add(failedRecipe(null, recipe, "identity", error));
+            }
+        }
+        ordered.sort(Comparator.comparing(IdentifiedRecipe::id));
+        List<RecipeExport> result = new ArrayList<>(recipes.size());
+        for (IdentifiedRecipe<T> recipe : ordered) {
+            try {
+                result.add(export.apply(recipe.value(), recipe.id()));
+            } catch (RuntimeException | LinkageError error) {
+                result.add(failedRecipe(recipe.id(), recipe.value(), "metadata_or_adapter", error));
+            }
+        }
+        rows.sort(Comparator.comparing(row -> row.row().toString()));
+        result.addAll(rows);
+        return result;
+    }
+
+    private static RecipeExport failedRecipe(String id, Object recipe, String phase, Throwable error) {
+        JsonObject row = new JsonObject();
+        row.addProperty("id", id);
+        row.addProperty("type", "UNKNOWN");
+        row.addProperty("recipe_class", recipe == null ? "UNKNOWN" : recipe.getClass().getName());
+        row.addProperty("parsed", false);
+        row.addProperty("normalization", "error");
+        JsonArray issues = new JsonArray();
+        issues.add(phase + ": " + describe(error));
+        row.add("issues", issues);
+        return new RecipeExport(row, "UNKNOWN", true, true);
+    }
+
+    private static RecipeExport exportRecipe(Recipe<?> recipe, String recipeId, RegistryAccess access) {
         JsonObject row = new JsonObject();
         String serializer = id(BuiltInRegistries.RECIPE_SERIALIZER.getKey(recipe.getSerializer()));
         ResourceLocation typeKey = BuiltInRegistries.RECIPE_TYPE.getKey(recipe.getType());
         String type = typeKey == null ? serializer : typeKey.toString();
-        row.addProperty("id", recipe.getId().toString());
+        row.addProperty("id", recipeId);
         row.addProperty("type", type);
         row.addProperty("serializer", serializer);
         row.addProperty("recipe_class", recipe.getClass().getName());
@@ -267,12 +341,18 @@ public final class RecipeGraphExporter {
                     JsonObject tag = new JsonObject();
                     tag.addProperty("kind", "tag");
                     tag.addProperty("id", tagId);
-                    tag.addProperty("count", ingredientCount(ingredientJson, ingredient));
-                    flatInputs.add(tag);
+                    try {
+                        tag.addProperty("count", ingredientCount(ingredientJson, ingredient));
+                        flatInputs.add(tag);
+                    } catch (RuntimeException | LinkageError error) {
+                        group.addProperty("count_error", describe(error));
+                        partial = true;
+                    }
                     group.addProperty("membership", "generated/runtime-dumps/tags.json#item_tags/" + tagId);
                 } else {
                     try {
                         for (ItemStack stack : ingredient.getItems()) {
+                            if (stack.isEmpty()) continue;
                             JsonObject alternative = stackJson(stack, "item");
                             alternatives.add(alternative);
                             flatInputs.add(alternative.deepCopy());
@@ -348,8 +428,8 @@ public final class RecipeGraphExporter {
         }
 
         ReflectiveRecipeFamilyAdapter.Result semantics = ReflectiveRecipeFamilyAdapter.inspect(recipe);
-        if (groups.isEmpty()) {
-            append(groups, semantics.inputGroups());
+        if (flatInputs.isEmpty()) {
+            if (groups.isEmpty()) append(groups, semantics.inputGroups());
             append(flatInputs, semantics.inputs());
         }
         if (semantics.authoritativeOutputs()) {
@@ -372,7 +452,7 @@ public final class RecipeGraphExporter {
             row.add("normalization_evidence", semantics.evidence());
         }
         if (!semantics.contextualComplete()) {
-            issues.add("contextual adapter could not prove every typed effect");
+            issues.add("recipe adapter could not prove every required input or typed effect");
             partial = true;
         }
 
@@ -414,8 +494,9 @@ public final class RecipeGraphExporter {
         } finally {
             buffer.release();
         }
-        if (groups.isEmpty() && flatInputs.isEmpty() && fluidsIn.isEmpty() && !hasNavigableOutcome(outputs, fluidsOut, effects)) {
-            issues.add("no normalized inputs, outputs, or contextual effects");
+        if (!hasNavigableInput(flatInputs, fluidsIn, catalysts,
+                semantics.operationKind() != null && semantics.contextualComplete() && !effects.isEmpty())) {
+            issues.add("no usable inputs or reviewed input-free context");
             partial = true;
         }
         row.add("serializer_payload", payload);
@@ -439,20 +520,31 @@ public final class RecipeGraphExporter {
         return !outputs.isEmpty() || !fluidsOut.isEmpty() || !effects.isEmpty();
     }
 
+    static boolean hasNavigableInput(JsonArray items, JsonArray fluids, JsonArray catalysts, boolean reviewedContext) {
+        return !items.isEmpty() || !fluids.isEmpty() || !catalysts.isEmpty() || reviewedContext;
+    }
+
     static int ingredientCount(JsonElement ingredient, Ingredient fallback) {
+        return resolveIngredientCount(ingredient, () -> java.util.Arrays.stream(fallback.getItems())
+                .filter(stack -> !stack.isEmpty()).mapToInt(ItemStack::getCount).toArray());
+    }
+
+    static int resolveIngredientCount(JsonElement ingredient, Supplier<int[]> expansion) {
         if (ingredient != null && ingredient.isJsonObject()) {
             JsonElement count = ingredient.getAsJsonObject().get("count");
-            if (count != null && count.isJsonPrimitive() && count.getAsJsonPrimitive().isNumber()) {
-                return Math.max(1, count.getAsInt());
+            if (count != null) {
+                if (!count.isJsonPrimitive() || !count.getAsJsonPrimitive().isNumber()) {
+                    throw new IllegalArgumentException("ingredient count is not numeric");
+                }
+                int exact = count.getAsBigDecimal().intValueExact();
+                if (exact <= 0) throw new IllegalArgumentException("ingredient count is not positive");
+                return exact;
             }
         }
-        int maximum = 1;
-        try {
-            for (ItemStack stack : fallback.getItems()) maximum = Math.max(maximum, stack.getCount());
-        } catch (Exception ignored) {
-            // The surrounding normalizer reports ingredient expansion failures.
-        }
-        return maximum;
+        int[] counts = expansion.get();
+        if (counts.length == 0 || counts[0] <= 0) throw new IllegalArgumentException("no resolved ingredient count");
+        for (int count : counts) if (count != counts[0]) throw new IllegalArgumentException("nonuniform ingredient count");
+        return counts[0];
     }
 
     @SuppressWarnings({"rawtypes", "unchecked"})
@@ -476,7 +568,7 @@ public final class RecipeGraphExporter {
         return tag != null && tag.isJsonPrimitive() ? tag.getAsString() : null;
     }
 
-    private static <T> JsonObject registryRows(Registry<T> registry) {
+    private static <T> JsonObject registryRows(Registry<T> registry, JsonArray issues) {
         JsonObject rows = new JsonObject();
         registry.keySet().stream().sorted(Comparator.comparing(ResourceLocation::toString)).forEach(key -> {
             T value = registry.get(key);
@@ -484,11 +576,15 @@ public final class RecipeGraphExporter {
             row.addProperty("namespace", key.getNamespace());
             if (value != null) row.addProperty("java_class", value.getClass().getName());
             if (value instanceof Item item) {
-                row.addProperty("description_id", item.getDescriptionId());
-                row.addProperty("max_stack_size", item.getMaxStackSize());
-                row.addProperty("max_damage", item.getMaxDamage());
-                FoodProperties food = item.getFoodProperties(new ItemStack(item), null);
-                if (food != null) row.add("food", foodPropertiesRow(food));
+                try {
+                    row.addProperty("description_id", item.getDescriptionId());
+                    row.addProperty("max_stack_size", item.getMaxStackSize());
+                    row.addProperty("max_damage", item.getMaxDamage());
+                } catch (RuntimeException | LinkageError error) {
+                    registryIssue(key.toString(), error, issues);
+                }
+                JsonObject food = guardedFood(key.toString(), () -> lookupFood(item), issues);
+                if (food != null) row.add("food", food);
             } else if (value instanceof Block block) {
                 row.addProperty("description_id", block.getDescriptionId());
                 Item blockItem = block.asItem();
@@ -539,6 +635,10 @@ public final class RecipeGraphExporter {
     }
 
     private static JsonObject envelope(String schema, String snapshotId, String generatedAt, MinecraftServer server) {
+        return envelope(schema, snapshotId, generatedAt, server, "dump");
+    }
+
+    private static JsonObject envelope(String schema, String snapshotId, String generatedAt, MinecraftServer server, String subcommand) {
         JsonObject out = new JsonObject();
         out.addProperty("schema", schema);
         out.addProperty("snapshot_id", snapshotId);
@@ -547,11 +647,11 @@ public final class RecipeGraphExporter {
         out.addProperty("minecraft", SharedConstants.getCurrentVersion().getName());
         out.addProperty("forge", FMLLoader.versionInfo().forgeVersion());
         out.addProperty("loader", "forge");
-        out.addProperty("generated_by", RecipeGraphMod.MOD_ID + ":/runtimedata dump");
+        out.addProperty("generated_by", RecipeGraphMod.MOD_ID + ":/runtimedata " + subcommand);
         return out;
     }
 
-    private static String describe(Exception error) {
+    private static String describe(Throwable error) {
         String message = error.getMessage();
         return error.getClass().getName() + (message == null || message.isBlank() ? "" : ": " + message);
     }
@@ -572,5 +672,6 @@ public final class RecipeGraphExporter {
         }
     }
 
-    private record RecipeExport(JsonObject row, String type, boolean partial, boolean error) {}
+    private record IdentifiedRecipe<T>(String id, T value) {}
+    record RecipeExport(JsonObject row, String type, boolean partial, boolean error) {}
 }

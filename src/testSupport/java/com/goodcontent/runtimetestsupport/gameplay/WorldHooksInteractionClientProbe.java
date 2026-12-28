@@ -1,5 +1,7 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureRenderMatch;
+
 import com.goodcontent.smolderingblocks.CharredModel;
 import com.goodcontent.smolderingblocks.RemnantMemory;
 import com.google.gson.JsonObject;
@@ -37,11 +39,37 @@ public final class WorldHooksInteractionClientProbe {
     private static int lastSequence, requests;
     private static net.minecraft.client.multiplayer.ClientLevel observedLevel;
     private static BlockPos observedTarget;
-    private static boolean observedSmoldering, targetInFrustum;
-    private static int matchedTick=-1, renderTick=-1, renders;
+    private static boolean observedSmoldering;
+    private static final FixtureRenderMatch FRAMES = new FixtureRenderMatch();
     private WorldHooksInteractionClientProbe() {}
 
     public static Map<String, Object> run(Minecraft mc, JsonObject input) {
+        boolean valid = false;
+        try {
+            var row = observe(mc, input);
+            valid = "NATIVE_MODEL_READY_NOT_VISUALLY_REVIEWED".equals(row.get("state"));
+            return row;
+        } finally { if (!valid) invalidate(); }
+    }
+
+    private static void invalidate() {
+        FRAMES.invalidate();
+        observedLevel = null;
+        observedTarget = null;
+        observedSmoldering = false;
+    }
+
+    @net.minecraftforge.eventbus.api.SubscribeEvent
+    public static void levelUnloaded(net.minecraftforge.event.level.LevelEvent.Unload event) {
+        if (event.getLevel() == observedLevel) invalidate();
+    }
+
+    @net.minecraftforge.eventbus.api.SubscribeEvent
+    public static void logout(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
+        if (observedLevel != null) invalidate();
+    }
+
+    private static Map<String, Object> observe(Minecraft mc, JsonObject input) {
         check(Boolean.getBoolean("bc.pack_test.gameplay_client") && mc.isSameThread(), "native client driver/thread required");
         check(ACTIONS.contains(WorldHooksInteractionWorldProbe.text(input, "action")), "unknown world-hooks client action");
         check(mc.player != null && mc.level != null && mc.gameMode != null && mc.getConnection() != null,
@@ -109,12 +137,13 @@ public final class WorldHooksInteractionClientProbe {
         row.put("native_source_nbt", memory.saveWithFullMetadata().toString()); row.put("terrain_quads", quads);
         row.put("terrain_sprites", List.copyOf(sprites));
         if(observedLevel!=mc.level || !target.equals(observedTarget) || observedSmoldering!=smoldering) {
+            FRAMES.invalidate();
             observedLevel=mc.level;observedTarget=target;observedSmoldering=smoldering;
-            matchedTick=mc.player.tickCount;renderTick=-1;renders=0;targetInFrustum=false;
         }
-        boolean ready=mc.player.tickCount>matchedTick;
-        row.put("ready",ready);row.put("framebuffer_ready",ready&&renderTick>matchedTick&&renders>=2&&targetInFrustum&&!mc.isPaused());
-        row.put("render_events_after_match",renders);row.put("last_render_client_tick",renderTick);row.put("target_in_native_frustum",targetInFrustum);
+        FRAMES.match(mc.player.tickCount);
+        row.put("ready",FRAMES.ready(mc.player.tickCount));
+        row.put("framebuffer_ready",FRAMES.framebufferReady(mc.player.tickCount)&&!mc.isPaused());
+        row.put("render_events_after_match",FRAMES.renders());row.put("last_render_client_tick",FRAMES.renderTick());row.put("target_in_native_frustum",FRAMES.inFrustum());
         row.put("state", "NATIVE_MODEL_READY_NOT_VISUALLY_REVIEWED");
         return row;
     }
@@ -123,9 +152,10 @@ public final class WorldHooksInteractionClientProbe {
         if(bound==null || observedTarget==null || event.getStage()!=net.minecraftforge.client.event.RenderLevelStageEvent.Stage.AFTER_PARTICLES) return;
         Minecraft mc=Minecraft.getInstance();
         if(mc.level!=observedLevel || mc.player==null || !mc.player.getUUID().equals(owner)
-                || !Boolean.getBoolean("bc.pack_test.gameplay_client") || !"debug".equals(System.getProperty("bc.pack_test.diagnostics.mode"))) return;
-        renderTick=mc.player.tickCount;renders=Math.min(1000,renders+1);
-        targetInFrustum=event.getFrustum().isVisible(new net.minecraft.world.phys.AABB(observedTarget).inflate(.5));
+                || !Boolean.getBoolean("bc.pack_test.gameplay_client") || !"debug".equals(System.getProperty("bc.pack_test.diagnostics.mode"))) {
+            invalidate();return;
+        }
+        FRAMES.render(mc.player.tickCount,event.getFrustum().isVisible(new net.minecraft.world.phys.AABB(observedTarget).inflate(.5)));
     }
     private static void check(boolean condition, String message) { if (!condition) throw new IllegalStateException(message); }
 }

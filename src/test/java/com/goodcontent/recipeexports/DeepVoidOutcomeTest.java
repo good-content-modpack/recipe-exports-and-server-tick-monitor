@@ -5,6 +5,15 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 final class DeepVoidOutcomeTest {
+    @Test void disabledReadIsOneExactActorAndEventWithoutChangingOtherTicks() {
+        Object event = new Object(), actor = new Object();
+        assertTrue(DeepVoidOutcome.scopedDisable(true, true, false, event, event, actor, actor));
+        assertFalse(DeepVoidOutcome.scopedDisable(true, true, true, event, event, actor, actor));
+        assertFalse(DeepVoidOutcome.scopedDisable(true, false, false, event, event, actor, actor));
+        assertFalse(DeepVoidOutcome.scopedDisable(false, true, false, event, event, actor, actor));
+        assertFalse(DeepVoidOutcome.scopedDisable(true, true, false, event, new Object(), actor, actor));
+        assertFalse(DeepVoidOutcome.scopedDisable(true, true, false, event, event, actor, new Object()));
+    }
     @Test void failedAndCapabilityOnlyEntriesMustBothRestoreTheSourcePose() {
         for (boolean flag : new boolean[]{false, true}) {
             var outcome = DeepVoidOutcome.classify(true, true, false, flag, true);

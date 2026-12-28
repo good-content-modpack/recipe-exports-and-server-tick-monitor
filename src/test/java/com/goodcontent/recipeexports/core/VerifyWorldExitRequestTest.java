@@ -113,6 +113,8 @@ class VerifyWorldExitRequestTest {
             Files.createSymbolicLink(f.dir, alternate);
             assertFalse(VerifyWorldExitRequest.safeBinding(f.binding));
             assertFalse(VerifyWorldExitRequest.requested(f.binding));
+            Files.write(alternate.resolve(f.binding.requestFile().getFileName()), f.payload());
+            assertFalse(VerifyWorldExitRequest.requested(f.binding)); // regular leaf through a linked ancestor
         }
     }
 
@@ -121,6 +123,9 @@ class VerifyWorldExitRequestTest {
             Object server = new Object(), level = new Object(), player = new Object();
             var loaded = identity(f, server, level, player);
             var gate = VerifyWorldExitRequest.afterLoaded(f.binding, loaded).orElseThrow();
+            assertTrue(gate.matches(loaded));
+            assertFalse(gate.matches(null)); // logout
+            assertFalse(gate.matches(identity(f, server, new Object(), player))); // replaced client world
             assertFalse(gate.claim(loaded, true)); // no request
             f.request(); assertFalse(gate.claim(loaded, false));
             assertFalse(gate.claim(identity(f, new Object(), level, player), true));
@@ -168,7 +173,11 @@ class VerifyWorldExitRequestTest {
         String source = Files.readString(Path.of("src/main/java/com/goodcontent/recipeexports/DebugWorldProbe.java"));
         int start = source.indexOf("private static void exitVerifiedFixtureIfRequested");
         String exit = source.substring(start, source.indexOf("@SubscribeEvent", start));
-        assertTrue(exit.indexOf("gate.claim") < exit.indexOf("client.level.disconnect()"));
+        int claim = exit.indexOf("gate.claim");
+        int drop = exit.indexOf("verifyExitGate = null", claim);
+        assertTrue(claim >= 0 && claim < drop && drop < exit.indexOf("client.level.disconnect()"));
+        assertTrue(exit.indexOf("if (!gate.matches(identity))") < exit.indexOf("ReflectiveEmiReadinessAdapter.isLoaded()"));
+        assertTrue(source.contains("onClientLogout(ClientPlayerNetworkEvent.LoggingOut event) {\n        verifyExitGate = null;"));
         assertTrue(exit.indexOf("client.level.disconnect()") < exit.indexOf("client.clearLevel()"));
         assertTrue(exit.indexOf("client.clearLevel()") < exit.indexOf("server.isShutdown()"));
         assertTrue(exit.indexOf("server.isShutdown()") < exit.indexOf("BC_DEBUG_WORLD_EXITED"));

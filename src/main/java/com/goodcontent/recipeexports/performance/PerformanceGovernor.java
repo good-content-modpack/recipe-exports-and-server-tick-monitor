@@ -5,6 +5,7 @@ import java.util.Objects;
 public final class PerformanceGovernor {
     private final PerformanceGovernorPolicy policy;
     private final DistantGenerationControl distantGeneration;
+    private boolean pauseApplied;
     private String lastReason = "warming up";
 
     public PerformanceGovernor(
@@ -16,13 +17,16 @@ public final class PerformanceGovernor {
 
     public Transition sample(final double milliseconds) {
         final PerformanceGovernorPolicy.Decision decision = policy.sample(milliseconds);
-        if (decision.action() == PerformanceGovernorPolicy.Action.NONE) return Transition.NONE;
         lastReason = decision.reason();
+        if (decision.action() == PerformanceGovernorPolicy.Action.NONE) return Transition.NONE;
         try {
             if (decision.action() == PerformanceGovernorPolicy.Action.PAUSE) {
-                return distantGeneration.pause() ? Transition.PAUSED : Transition.PAUSE_SKIPPED;
+                if (!pauseApplied) pauseApplied = distantGeneration.pause();
+                return pauseApplied ? Transition.PAUSED : Transition.PAUSE_SKIPPED;
             }
+            if (!pauseApplied) return Transition.RECOVERED_WITHOUT_OVERRIDE;
             distantGeneration.resume();
+            pauseApplied = false;
             return Transition.RESUMED;
         } catch (RuntimeException | LinkageError error) {
             lastReason = "Distant Horizons API failure: " + error.getClass().getSimpleName();
@@ -35,6 +39,7 @@ public final class PerformanceGovernor {
     boolean closeObserved() {
         try {
             distantGeneration.resume();
+            pauseApplied = false;
             return true;
         } catch (RuntimeException | LinkageError error) {
             // Failure remains visible even at INFO; shutdown is never blocked.
@@ -75,6 +80,7 @@ public final class PerformanceGovernor {
         NONE,
         PAUSED,
         PAUSE_SKIPPED,
+        RECOVERED_WITHOUT_OVERRIDE,
         RESUMED,
         ADAPTER_FAILED
     }

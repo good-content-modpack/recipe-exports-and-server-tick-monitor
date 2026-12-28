@@ -1,5 +1,6 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureKineticLayout;
 import com.google.gson.JsonObject;
 import com.simibubi.create.content.kinetics.base.KineticBlockEntity;
 import net.minecraft.client.Minecraft;
@@ -7,9 +8,12 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.AABB;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.event.level.LevelEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.registries.ForgeRegistries;
@@ -28,6 +32,8 @@ public final class NativeKineticOverloadClientProbe {
     private static final Set<String> STAGES=Set.of("below","boundary","repeat","base_excess","recovered","reentry");
     private static final BlockPos COG=new BlockPos(999888,317,999936), CRANK=COG.above(2),SHAFT=COG.above();
     private static Session session;
+    // Releasing a world must not rearm this one-episode fixture in the same client process.
+    private static boolean episodeUsed;
     private NativeKineticOverloadClientProbe(){}
     private static final class Session {
         final ClientLevel level;final UUID player;final Map<String,String> binding;final int startTick,critical;final long wall=System.nanoTime();
@@ -37,18 +43,22 @@ public final class NativeKineticOverloadClientProbe {
     }
     public static Map<String,Object> run(Minecraft mc,JsonObject in){
         guard(mc,in);String action=in.get("action").getAsString();NativeSystemsFixture.need(ACTIONS.contains(action),"unknown overload client action");
-        if(action.equals("overload-client-start")){NativeSystemsFixture.need(session==null&&in.has("critical_loads")&&in.get("critical_loads").getAsInt()>=2&&in.get("critical_loads").getAsInt()<=8,"one overload client episode with bounded actual server plan");session=new Session(mc,in);return report(mc,session,false,false);}
+        if(action.equals("overload-client-start")){
+            NativeSystemsFixture.need(!episodeUsed&&in.has("critical_loads")&&FixtureKineticLayout.validCriticalLoads(in.get("critical_loads").getAsInt()),"one overload client episode with bounded actual server plan");
+            session=new Session(mc,in);episodeUsed=true;return report(mc,session,false,false);
+        }
         Session s=session;NativeSystemsFixture.need(s!=null&&!s.closed&&s.level==mc.level&&s.player.equals(mc.player.getUUID())&&s.binding.equals(NativeSystemsFixture.binding(in,true)),"overload client native/candidate drift");
         int seq=in.get("sequence").getAsInt();NativeSystemsFixture.need(seq>s.sequence,"overload client replay");s.sequence=seq;
         boolean abort=action.equals("overload-client-abort");if(!abort)NativeSystemsFixture.need(++s.requests<=512&&mc.player.tickCount-s.startTick<=320&&System.nanoTime()-s.wall<=60_000_000_000L,"overload client finite320tick/60second/512request budget exceeded");
         if(action.equals("overload-client-finish")||abort){
             if(!abort)NativeSystemsFixture.need(in.has("capture_complete")&&in.get("capture_complete").getAsBoolean(),"parent real-frame capture acknowledgement required");
-            s.closed=true;Map<String,Object> out=report(mc,s,true,false);out.put("aborted",abort);out.put("parent_capture_acknowledged",!abort);return out;
+            s.closed=true;session=null;Map<String,Object> out=report(mc,s,true,false);out.put("aborted",abort);out.put("parent_capture_acknowledged",!abort);return out;
         }
         String stage=in.get("stage").getAsString();NativeSystemsFixture.need(STAGES.contains(stage),"unknown overload client stage");
         if(!stage.equals(s.stage)){NativeSystemsFixture.need(!s.completedStages.contains(stage),"overload client stage replay");if(!s.stage.isEmpty())s.completedStages.add(s.stage);s.stage=stage;s.firstMatch=-1;s.lastNative=-1;s.renderTick=-1;s.renders=0;s.frustum=false;}
-        boolean expectedOver=Set.of("boundary","repeat","base_excess","reentry").contains(stage);int mills=Set.of("below","recovered").contains(stage)?s.critical-1:stage.equals("base_excess")?s.critical+1:s.critical;
-        NativeSystemsFixture.need(mills<=8,"overload client native workload exceeds approved8mills");int cogs=stage.equals("base_excess")?s.critical+1:s.critical;
+        boolean expectedOver=Set.of("boundary","repeat","base_excess","reentry").contains(stage);
+        var layout=FixtureKineticLayout.forStage(stage,s.critical);
+        int mills=layout.mills(),cogs=layout.cogs();
         var sourceBlock=mc.level.getBlockState(CRANK).getBlock();
         float expectedRpm=sourceBlock instanceof com.simibubi.create.content.kinetics.crank.HandCrankBlock crankBlock?Math.abs(crankBlock.getRotationSpeed()):Float.NaN;
         List<Map<String,Object>> observed=new ArrayList<>();boolean matches=Float.isFinite(expectedRpm)&&expectedRpm>0;
@@ -58,16 +68,26 @@ public final class NativeKineticOverloadClientProbe {
             boolean nativeKinetic=be instanceof KineticBlockEntity;boolean over=nativeKinetic&&((KineticBlockEntity)be).isOverStressed();float speed=nativeKinetic?((KineticBlockEntity)be).getSpeed():Float.NaN,theory=nativeKinetic?((KineticBlockEntity)be).getTheoreticalSpeed():Float.NaN;
             // Native source-block RPM getter, not a fabricated speed or a server state read.
             // Server still independently qualifies source capacity/loss/event arithmetic.
-            boolean match=actual.equals(expected)&&nativeKinetic&&over==expectedOver&&Float.isFinite(theory)&&Math.abs(Math.abs(theory)-expectedRpm)<.01
+            boolean match=mc.level.hasChunkAt(q)&&actual.equals(expected)&&nativeKinetic&&over==expectedOver&&Float.isFinite(theory)&&Math.abs(Math.abs(theory)-expectedRpm)<.01
                     &&Float.isFinite(speed)&&(expectedOver?Math.abs(speed)<.001:Math.abs(Math.abs(speed)-expectedRpm)<.01);
             matches&=match;Map<String,Object> row=new LinkedHashMap<>();row.put("position",List.of(q.getX(),q.getY(),q.getZ()));row.put("native_block",actual);row.put("native_be",be==null?"MISSING":be.getClass().getName());row.put("overstressed",over);row.put("native_speed",Float.isFinite(speed)?speed:"MISSING");row.put("native_theoretical_rpm",Float.isFinite(theory)?theory:"MISSING");row.put("matches",match);observed.add(row);
         }
-        if(stage.equals("recovered"))matches&=mc.level.getBlockState(COG.offset(s.critical-1,-1,0)).isAir()&&mc.level.getBlockState(COG.offset(s.critical,-1,0)).isAir()&&mc.level.getBlockState(COG.offset(s.critical,0,0)).isAir();
+        boolean exactFootprint=layout.extraCellsMatch(i->unoccupied(mc.level,COG.offset(i,0,0),false),
+                i->unoccupied(mc.level,COG.offset(i,-1,0),false),i->unoccupied(mc.level,COG.offset(i,-1,0),true));
+        matches&=exactFootprint;
         if(!matches){s.firstMatch=-1;s.renderTick=-1;s.renders=0;s.frustum=false;}else if(s.firstMatch<0)s.firstMatch=mc.player.tickCount;
         s.lastNative=mc.player.tickCount;boolean ready=matches&&s.firstMatch>=0&&mc.player.tickCount>s.firstMatch;
         boolean framebuffer=ready&&s.renderTick>s.firstMatch&&s.renders>=2&&s.frustum&&mc.screen==null&&!mc.isPaused()&&mc.getMainRenderTarget().width>0&&mc.getMainRenderTarget().height>0;
-        s.last=Map.of("members",observed,"actual_native_client_tick",mc.player.tickCount,"first_native_match_tick",s.firstMatch,"expected_overstressed",expectedOver,"actual_expected_millstones",mills);
+        s.last=Map.of("members",observed,"actual_native_client_tick",mc.player.tickCount,"first_native_match_tick",s.firstMatch,"expected_overstressed",expectedOver,"actual_expected_millstones",mills,"unused_footprint_matches",exactFootprint);
         return report(mc,s,ready,framebuffer);
+    }
+    @SubscribeEvent public static void logout(ClientPlayerNetworkEvent.LoggingOut event){session=null;}
+    @SubscribeEvent public static void unloaded(LevelEvent.Unload event){
+        if(session!=null&&event.getLevel()==session.level)session=null;
+    }
+    private static boolean unoccupied(ClientLevel level,BlockPos pos,boolean stoneSupport){
+        return level.hasChunkAt(pos)&&level.getBlockEntity(pos)==null
+                &&(stoneSupport?level.getBlockState(pos).is(Blocks.STONE):level.getBlockState(pos).isAir());
     }
     @SubscribeEvent public static void rendered(RenderLevelStageEvent event){Session s=session;if(s==null||s.closed||s.firstMatch<0||event.getStage()!=RenderLevelStageEvent.Stage.AFTER_PARTICLES)return;
         Minecraft mc=Minecraft.getInstance();if(mc.level!=s.level||mc.player==null||!s.player.equals(mc.player.getUUID()))return;

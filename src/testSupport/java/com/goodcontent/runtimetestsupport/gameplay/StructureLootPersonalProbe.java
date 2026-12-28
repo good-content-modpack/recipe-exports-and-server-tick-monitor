@@ -1,6 +1,7 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
 import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.SelectedLootResources;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -24,7 +25,9 @@ import net.minecraft.world.item.alchemy.Potions;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.structure.Structure;
+import net.minecraft.world.level.storage.loot.BuiltInLootTables;
 import net.minecraft.world.level.storage.loot.LootDataType;
+import net.minecraft.world.level.storage.loot.LootTable;
 import net.minecraft.world.level.storage.loot.LootParams;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParamSets;
 import net.minecraft.world.level.storage.loot.parameters.LootContextParams;
@@ -41,6 +44,7 @@ import noobanidus.mods.lootr.data.DataStorage;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import net.minecraft.world.level.storage.LevelResource;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayDeque;
@@ -235,12 +239,15 @@ public final class StructureLootPersonalProbe {
         boolean largeCarry = false, geologicalFeed = false;
         for (String id : List.of("quark:misc/monster_box", "quark:entities/stoneling_carry", "wares:gameplay/empty_package", "minecraft:empty", "the_bumblezone:structures/sempiternal_sanctum/sudoku_failed")) {
             ResourceLocation key = new ResourceLocation(id);
-            if (!player.server.getLootData().getKeys(LootDataType.TABLE).contains(key)) throw new IllegalStateException("negative table missing " + key);
-            var table = player.server.getLootData().getLootTable(key);
+            var lootData = player.server.getLootData();
+            var table = lootData.getLootTable(key);
+            boolean emptySentinel = key.equals(BuiltInLootTables.EMPTY);
+            if (emptySentinel ? table != LootTable.EMPTY : !lootData.getKeys(LootDataType.TABLE).contains(key))
+                throw new IllegalStateException("negative table missing or not the native empty sentinel " + key);
             for (long seed = 1; seed <= 128; seed++) {
                 var items = table.getRandomItems(params, seed);
                 for (ItemStack stack : items) policy.check(stack);
-                if ((id.equals("minecraft:empty") || id.endsWith("/sudoku_failed")) && !items.isEmpty())
+                if ((emptySentinel || id.endsWith("/sudoku_failed")) && !items.isEmpty())
                     throw new IllegalStateException("empty/fully-filtered failure acquired filler " + id);
                 if (id.equals("quark:entities/stoneling_carry")) {
                     if (items.size() > 1) throw new IllegalStateException("CHEST-context mob reward acquired generic supplies");
@@ -380,17 +387,22 @@ public final class StructureLootPersonalProbe {
         for (JsonElement element : review.getAsJsonArray("tables")) {
             JsonObject row = element.getAsJsonObject(); String table = row.get("id").getAsString(); String kind = row.get("kind").getAsString();
             List<Map<String, Object>> templates = new ArrayList<>();
-            boolean dataReachable = reachable.contains("table:" + table);
+            List<String> missingTemplateWitnesses = new ArrayList<>();
+            boolean graphReference = reachable.contains("table:" + table), reachedNativeTemplateConsumer = false;
             for (JsonElement witness : row.getAsJsonArray("template_consumers")) {
                 var matcher = TEMPLATE.matcher(witness.getAsString());
                 if (!matcher.find()) throw new IllegalStateException("unparseable reviewed native template witness");
                 ResourceLocation id = new ResourceLocation(matcher.group(1), matcher.group(2));
                 var nativeTemplate = player.server.getStructureManager().get(id);
                 String node = "template:" + id;
-                boolean reached = reachable.contains(node); dataReachable |= reached;
-                List<String> chain = chain(node, predecessor);
-                templates.add(Map.of("template", id.toString(), "loaded_native_template", nativeTemplate.isPresent(), "data_reachable", reached,
-                        "registry_path", chain, "reviewed_block_consumer", witness.getAsString()));
+                boolean reached = reachable.contains(node);
+                boolean verified = nativeTemplate.isPresent() && templateContainsLoot(nativeTemplate.get().save(new CompoundTag()), table);
+                graphReference |= reached;
+                reachedNativeTemplateConsumer |= reached && verified;
+                if (!verified) missingTemplateWitnesses.add(id + (nativeTemplate.isPresent() ? " no longer contains reviewed table NBT" : " not loaded"));
+                templates.add(Map.of("template", id.toString(), "loaded_native_template", nativeTemplate.isPresent(),
+                        "template_loot_table_nbt_verified", verified, "graph_reference", reached, "data_reachable", reached && verified,
+                        "registry_path", chain(node, predecessor), "reviewed_block_consumer", witness.getAsString()));
             }
             boolean loaded = player.server.getLootData().getKeys(LootDataType.TABLE).contains(new ResourceLocation(table));
             // Pinned RatsMod.addRatlantisDatapack registers pack ID "ratlantis".
@@ -404,16 +416,18 @@ public final class StructureLootPersonalProbe {
                 ratlantisConjuncts.put("structure_set_absent", !access.registryOrThrow(Registries.STRUCTURE_SET).containsKey(ship));
                 ratlantisConjuncts.put("structure_absent", !access.registryOrThrow(Registries.STRUCTURE).containsKey(ship));
                 ratlantisConjuncts.put("loot_table_absent", !loaded);
-                ratlantisConjuncts.put("no_active_data_or_template_path", !dataReachable);
+                ratlantisConjuncts.put("no_active_data_or_template_path", !graphReference);
             }
             boolean disabledRatlantis = !ratlantisConjuncts.isEmpty() && ratlantisConjuncts.values().stream().allMatch(Boolean.TRUE::equals);
             boolean exactArchaeology = exactGoetyArchaeology(player, review, table);
-            if (kind.equals("unresolved") && !disabledRatlantis) {
-                if (!exactArchaeology && !loaded) blockers.add(table + (dataReachable ? ": missing table on reachable data/template path" : ": missing table; custom placement activity remains UNKNOWN"));
+            if (!disabledRatlantis && !exactArchaeology && (kind.equals("physical") || kind.equals("unresolved"))) {
+                for (String missing : missingTemplateWitnesses) blockers.add(table + ": reviewed physical witness " + missing);
+                if (!loaded && (kind.equals("unresolved") || !templates.isEmpty()))
+                    blockers.add(table + (graphReference ? ": missing table on referenced data/template path" : ": missing table; custom placement activity remains UNKNOWN"));
             }
             String namespace = new ResourceLocation(table).getNamespace();
             boolean orphanDefinition = Set.of("apotheosis", "apotheotic_additions").contains(namespace)
-                    && !ModList.get().isLoaded(namespace) && !dataReachable && templates.isEmpty()
+                    && !ModList.get().isLoaded(namespace) && !graphReference && templates.isEmpty()
                     && row.getAsJsonArray("worldgen_consumers").isEmpty();
             Map<String, Object> unused = unusedEvidence.getOrDefault(table, Map.of());
             boolean reviewedUnused = Boolean.TRUE.equals(unused.get("inactive")) && templates.isEmpty()
@@ -431,7 +445,8 @@ public final class StructureLootPersonalProbe {
                 observation.put("activity_verdict", disabledRatlantis ? "optional_ratlantis_pack_unselected_and_native_placement_roots_and_table_absent"
                         : reviewedUnused ? "finite_pinned_datagen_only_definition_and_no_selected_native_consumer"
                         : exactArchaeology ? "exact_native_goety_brushable_gravel_nonphysical_context"
-                        : dataReachable ? "reachable_data_path_not_placement_frequency"
+                        : reachedNativeTemplateConsumer ? "reachable_verified_native_template_nbt_not_placement_frequency"
+                        : graphReference ? "graph_reference_not_verified_native_consumer"
                         : orphanDefinition ? "reviewed_orphan_definition_no_loaded_provider_or_known_consumer" : "not_proven_by_data_graph");
                 observations.add(observation);
             }
@@ -439,6 +454,16 @@ public final class StructureLootPersonalProbe {
         return Map.of("complete", blockers.isEmpty(), "blocking_findings", blockers, "consumer_observations", observations,
                 "loaded_dimension_biomes", dimensionBiomes, "selected_native_packs", selectedPacks, "root_count", roots.size(), "reachable_nodes", reachable.size(),
                 "limits", "Structure-set roots are conservative across native generator configurations. Data reachability does not prove biome-valid placement or custom Java enablement. Missing/custom unknowns are not silently excluded.");
+    }
+
+    private static boolean templateContainsLoot(CompoundTag saved, String table) {
+        var blocks = saved.getList("blocks", 10);
+        for (int i = 0; i < blocks.size(); i++) {
+            var nbt = blocks.getCompound(i).getCompound("nbt");
+            if (!nbt.getString("id").isBlank() && !nbt.getString("id").equals("minecraft:brushable_block")
+                    && (table.equals(nbt.getString("LootTable")) || table.equals(nbt.getString("specialLootChest_table")))) return true;
+        }
+        return false;
     }
 
     private static ResourceLocation dataResource(String source) {
@@ -490,46 +515,28 @@ public final class StructureLootPersonalProbe {
             if (!allowed.contains(id) || contexts.put(id, row) != null) throw new IllegalStateException("unused-definition context escaped finite review");
         }
         if (!contexts.keySet().equals(allowed)) throw new IllegalStateException("missing reviewed unused-definition context");
-        Map<String, List<String>> selectedHits = new LinkedHashMap<>(), configHits = new LinkedHashMap<>();
-        for (String id : allowed) { selectedHits.put(id, new ArrayList<>()); configHits.put(id, new ArrayList<>()); }
-        int resourceCount = 0; long scannedBytes = 0;
-        // Selected native data only, including every selected physical template.
-        // A new positive literal is conservative blocking evidence, not an excuse
-        // to skip it because the resource is outside an old source inventory.
-        for (var entry : player.server.getResourceManager().listResources("", ignored -> true).entrySet()) {
-            if (++resourceCount > 100_000) throw new IllegalStateException("selected-consumer resource bound exceeded");
-            byte[] raw;
-            try (var input = entry.getValue().open()) { raw = input.readNBytes(33_554_433); }
-            if (raw.length > 33_554_432) throw new IllegalStateException("selected-consumer individual resource bound exceeded");
-            if (raw.length > 2 && raw[0] == (byte) 0x1f && raw[1] == (byte) 0x8b) {
-                try (var input = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(raw))) { raw = input.readNBytes(33_554_433); }
-            }
-            scannedBytes += raw.length;
-            if (raw.length > 33_554_432 || scannedBytes > 1_073_741_824L) throw new IllegalStateException("selected-consumer byte bound exceeded");
-            String text = new String(raw, StandardCharsets.UTF_8);
-            for (String id : allowed) {
-                if (entry.getKey().equals(dataResource(contexts.get(id).get("definition_resource").getAsString()))) continue;
-                if (text.contains(id) || text.contains(new ResourceLocation(id).getPath())) selectedHits.get(id).add(entry.getKey().toString());
-            }
+        Map<String, String> definitions = new LinkedHashMap<>();
+        Set<String> requiredResources = new LinkedHashSet<>();
+        for (var entry : contexts.entrySet()) {
+            String definition = dataResource(entry.getValue().get("definition_resource").getAsString()).toString();
+            definitions.put(entry.getKey(), definition);
+            requiredResources.add(definition);
+            if (entry.getValue().has("actual_template_witness"))
+                requiredResources.add(dataResource(entry.getValue().getAsJsonObject("actual_template_witness").get("resource").getAsString()).toString());
         }
-        Path root = player.server.getServerDirectory().toPath().toAbsolutePath().normalize(); int configCount = 0;
-        for (String directory : List.of("config", "defaultconfigs", "kubejs/server_scripts", "kubejs/startup_scripts")) {
-            Path base = root.resolve(directory);
-            if (!Files.exists(base)) continue;
-            try (var walk = Files.walk(base)) {
-                var paths = walk.iterator();
-                while (paths.hasNext()) {
-                    Path path = paths.next();
-                    if (Files.isSymbolicLink(path)) throw new IllegalStateException("symlink in reviewed code-configuration inputs");
-                    if (!Files.isRegularFile(path)) continue;
-                    if (++configCount > 100_000 || Files.size(path) > 33_554_432) throw new IllegalStateException("code-configuration scan bound exceeded");
-                    byte[] raw = Files.readAllBytes(path); scannedBytes += raw.length;
-                    if (scannedBytes > 1_073_741_824L) throw new IllegalStateException("consumer byte bound exceeded");
-                    String text = new String(raw, StandardCharsets.UTF_8);
-                    for (String id : allowed) if (text.contains(id) || text.contains(new ResourceLocation(id).getPath())) configHits.get(id).add(root.relativize(path).toString());
-                }
-            }
-        }
+        requiredResources.add(dataResource(source.getAsJsonObject("nonphysical_context").get("resource").getAsString()).toString());
+        var manager = player.server.getResourceManager();
+        var scan = SelectedLootResources.scan(prefix -> {
+            Map<String, SelectedLootResources.Input> resources = new LinkedHashMap<>();
+            manager.listResources(prefix, ignored -> true).forEach((id, resource) -> resources.put(id.toString(), resource::open));
+            return resources;
+        }, definitions, requiredResources);
+        var selectedHits = scan.hits();
+        int resourceCount = scan.resources();
+        var config = SelectedLootResources.scanConfig(player.server.getServerDirectory().toPath(),
+                player.server.getWorldPath(LevelResource.ROOT), allowed, scan.bytes());
+        var configHits = config.hits();
+        int configCount = config.resources();
         Map<String, Map<String, Object>> results = new LinkedHashMap<>();
         for (String id : allowed) {
             JsonObject row = contexts.get(id); ResourceLocation key = new ResourceLocation(id);
@@ -552,6 +559,7 @@ public final class StructureLootPersonalProbe {
             conjunction.put("exclusive_datagen_class_hash_matches", classMatches);
             conjunction.put("own_definition_resource_hash_matches", nativeResourceHash(player, row.get("definition_resource").getAsString(), row.get("definition_sha256").getAsString()));
             conjunction.put("no_reachable_native_data_consumer", !reachable.contains("table:" + id));
+            conjunction.put("required_selected_resource_coverage", scan.missing().isEmpty());
             conjunction.put("no_selected_data_or_physical_template_consumer", selectedHits.get(id).isEmpty());
             conjunction.put("no_selected_code_configuration_consumer", configHits.get(id).isEmpty());
             if (id.equals("rats:chest/plague_doctor_hut")) {
@@ -573,7 +581,8 @@ public final class StructureLootPersonalProbe {
             boolean inactive = conjunction.values().stream().allMatch(Boolean.TRUE::equals);
             results.put(id, Map.of("inactive", inactive, "conjuncts", conjunction, "selected_positive_consumers", selectedHits.get(id),
                     "code_configuration_positive_consumers", configHits.get(id), "selected_resources_examined", resourceCount,
-                    "configuration_files_examined", configCount, "limits", source.get("limits").getAsString()));
+                    "configuration_files_examined", configCount, "missing_selected_resources", scan.missing(),
+                    "scanned_resource_roots", scan.roots(), "limits", source.get("limits").getAsString()));
         }
         return results;
     }

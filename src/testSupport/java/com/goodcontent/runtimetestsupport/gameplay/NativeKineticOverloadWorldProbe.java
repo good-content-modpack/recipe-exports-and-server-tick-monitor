@@ -1,5 +1,7 @@
 package com.goodcontent.runtimetestsupport.gameplay;
 
+import com.goodcontent.runtimetestsupport.fixture.FixtureCleanup;
+import com.goodcontent.runtimetestsupport.fixture.FixtureKineticLayout;
 import com.goodcontent.transmissionlosses.api.TransmissionOverloadEvent;
 import com.goodcontent.transmissionlosses.config.TransmissionLossConfig;
 import com.google.gson.JsonObject;
@@ -11,6 +13,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.*;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import java.util.*;
@@ -36,7 +39,8 @@ public final class NativeKineticOverloadWorldProbe {
         final Set<BlockPos> mills=new LinkedHashSet<>(),cogs=new LinkedHashSet<>();
         int sequence,requests=1,uses,phaseUses,phaseTick,lastPulse=-100,eventCount,eventBaseline,matchingTicks;
         int critical;double capacityRate,impactRate,crankImpact,shaftImpact,cogImpact,baseRpm,k,maxMult,shaftLoss,cogLoss,plannedRpm;
-        String mode,phase="setup",failure="";boolean closed,aborted,phaseReady,timedOut;
+        String mode,phase="setup",failure="";boolean closed,aborted,phaseReady,timedOut,restoredPose;
+        List<String> cleanupFailures=List.of();
         Map<String,Object> current=Map.of();
         Session(ServerPlayer p,JsonObject in){pose=new NativeSystemsFixture.Pose(p);pose.park=VIEW;binding=NativeSystemsFixture.binding(in,false);tick=p.server.getTickCount();sequence=in.get("sequence").getAsInt();
             for(String key:List.of("below_capacity","loss_caused_overload","stable_no_duplicate","base_excess_not_new_loss_event","native_recovery","native_reentry"))checks.put(key,null);}
@@ -45,12 +49,29 @@ public final class NativeKineticOverloadWorldProbe {
     public static Map<String,Object> run(ServerPlayer p,JsonObject in){
         NativeSystemsFixture.guard(p,in);String action=in.get("action").getAsString();NativeSystemsFixture.need(ACTIONS.contains(action),"unknown overload action");
         if(action.equals("overload-start")){NativeSystemsFixture.need(session==null,"one overload episode; no reset/replay");
-            // Mills are placed one block below the cog row. Their supports,
-            // including the later base-excess mill, are part of the footprint.
-            NativeSystemsFixture.preflight(p.serverLevel(),COG.offset(-1,-2,-1),COG.offset(8,3,9));session=new Session(p,in);setup(session);return report(session,false);}
-        Session s=session;NativeSystemsFixture.need(s!=null&&!s.closed&&s.pose.p==p&&s.pose.level==p.serverLevel()&&s.binding.equals(NativeSystemsFixture.binding(in,false)),"overload native session/candidate drift");
+            Session started=new Session(p,in);session=started;
+            started.pose.setupWrites=new LinkedHashMap<>();
+            try{
+                // Mills lie below the cog row; their supports are part of the footprint.
+                NativeSystemsFixture.preflight(p.serverLevel(),COG.offset(-1,-2,-1),COG.offset(8,3,9));
+                setup(started);
+                return report(started,false);
+            }catch(RuntimeException failure){
+                fail(started,failure,true);
+                return report(started,true);
+            }finally{started.pose.setupWrites=null;}
+        }
+        Session s=session;NativeSystemsFixture.need(s!=null&&s.pose.p==p&&s.pose.level==p.serverLevel()&&s.binding.equals(NativeSystemsFixture.binding(in,false)),"overload native session/candidate drift");
         int sequence=in.get("sequence").getAsInt();NativeSystemsFixture.need(sequence>s.sequence,"overload replay");s.sequence=sequence;
-        boolean abort=action.equals("overload-abort");if(!abort)NativeSystemsFixture.need(++s.requests<=512&&budget(s),"overload finite320tick/60second/512request budget exceeded");
+        if(s.closed){
+            NativeSystemsFixture.need(action.equals("overload-observe")||action.equals("overload-abort"),"overload episode already closed");
+            return report(s,true);
+        }
+        boolean abort=action.equals("overload-abort");
+        if(!abort&&(++s.requests>512||!budget(s))){
+            fail(s,new IllegalStateException("overload finite320tick/60second/512request budget exceeded"),false);
+            return report(s,true);
+        }
         switch(action){
             case "overload-observe"->{return report(s,s.phaseReady||s.timedOut||!s.failure.isEmpty());}
             case "overload-boundary"->{require(s,"below");s.phase("boundary");addMill(s,s.critical-1);view(s);}
@@ -60,8 +81,8 @@ public final class NativeKineticOverloadWorldProbe {
                 NativeSystemsFixture.breakOwned(s.pose,COG.offset(s.critical,0,0),"create:cogwheel");s.cogs.remove(COG.offset(s.critical,0,0));view(s);}
             case "overload-reentry"->{require(s,"recovered");s.phase("reentry");addMill(s,s.critical-1);view(s);}
             case "overload-view"->view(s);
-            case "overload-finish"->{require(s,"reentry");NativeSystemsFixture.need(in.has("capture_complete")&&in.get("capture_complete").getAsBoolean(),"parent capture acknowledgement required before restoring pose");s.pose.restore();s.closed=true;}
-            case "overload-abort"->{s.aborted=true;s.pose.restore();s.closed=true;}
+            case "overload-finish"->{require(s,"reentry");NativeSystemsFixture.need(in.has("capture_complete")&&in.get("capture_complete").getAsBoolean(),"parent capture acknowledgement required before restoring pose");s.restoredPose=s.pose.restoreIfEligible();NativeSystemsFixture.need(s.restoredPose,"overload finish pose no longer eligible");s.closed=true;}
+            case "overload-abort"->fail(s,new IllegalStateException("parent abort"),false);
             default->throw new IllegalStateException("unexpected overload action");
         }
         return report(s,s.phaseReady||s.closed);
@@ -86,7 +107,7 @@ public final class NativeKineticOverloadWorldProbe {
         double capacity=s.capacityRate*s.plannedRpm;
         // Enumerate at most six bounded native load counts. Reserve the eighth millstone for
         // actual base-excess negative; no config/capacity edits or unbounded load search.
-        for(int n=2;n<=7;n++){double base=base(s,n,n),loss=loss(s,s.plannedRpm,n),below=base(s,n-1,n)+loss,excess=base(s,n+1,n+1);
+        for(int n=FixtureKineticLayout.MIN_CRITICAL_LOADS;n<=FixtureKineticLayout.MAX_CRITICAL_LOADS;n++){double base=base(s,n,n),loss=loss(s,s.plannedRpm,n),below=base(s,n-1,n)+loss,excess=base(s,n+1,n+1);
             if(base<=capacity+1e-5&&base+loss>capacity+1e-5&&below<capacity&&excess>capacity&&loss>0){s.critical=n;break;}}
         NativeSystemsFixture.need(s.critical>=2,"raw native rates/config have no bounded two-sided loss boundary plus base-excess negative within8mills; no config/budget repair");
         double base=base(s,s.critical,s.critical),loss=loss(s,s.plannedRpm,s.critical),below=base(s,s.critical-1,s.critical)+loss;
@@ -103,14 +124,34 @@ public final class NativeKineticOverloadWorldProbe {
     private static boolean budget(Session s){return s.pose.p.server.getTickCount()-s.tick<=320&&System.nanoTime()-s.wall<=60_000_000_000L;}
     private static void require(Session s,String phase){NativeSystemsFixture.need(s.phase.equals(phase)&&s.phaseReady&&!s.timedOut&&s.failure.isEmpty(),"overload expected ready live "+phase+", actual "+s.phase+" failure="+s.failure);NativeSystemsFixture.need(s.pose.p.server.getTickCount()-s.phaseTick<40,"overload live capture window expired; no repair/retry");
         if(!Boolean.TRUE.equals(sample(s).get("matches"))){s.checks.put(key(phase),false);s.failure="native state/event divergence before phase transition";s.phaseReady=false;throw new IllegalStateException(s.failure);}}
-    @SubscribeEvent public static void tick(TickEvent.ServerTickEvent event){Session s=session;if(s==null||s.closed||event.phase!=TickEvent.Phase.END||s.phase.equals("setup"))return;
+    private static void fail(Session s,RuntimeException failure,boolean rollbackSetup){
+        if(s.closed)return;
+        s.closed=true;s.aborted=true;s.phaseReady=false;
+        if(s.failure.isEmpty())s.failure=failure.toString();
+        if(s.checks.containsKey(key(s.phase)))s.checks.put(key(s.phase),false);
+        if(rollbackSetup){
+            s.phase="setup_failed";
+            FixtureCleanup.restoreReverse(failure,s.pose.setupWrites.values(),s.pose::rollbackSetup);
+        }
+        FixtureCleanup.attemptAll(failure,()->s.restoredPose=s.pose.restoreIfEligible());
+        s.cleanupFailures=Arrays.stream(failure.getSuppressed()).map(Throwable::toString).toList();
+    }
+    @SubscribeEvent public static void stopping(ServerStoppingEvent event){
+        Session s=session;
+        if(s!=null&&s.pose.p.server==event.getServer()){
+            fail(s,new IllegalStateException("server stopping"),false);
+            session=null;
+        }
+    }
+    @SubscribeEvent public static void tick(TickEvent.ServerTickEvent event){Session s=session;if(s==null||s.closed||event.phase!=TickEvent.Phase.END||event.getServer()!=s.pose.p.server||s.phase.equals("setup"))return;
         try{
             NativeSystemsFixture.live(s.pose.p);NativeSystemsFixture.need(s.pose.level==s.pose.p.serverLevel()&&budget(s),"overload native thread/actor/budget drift");
             NativeSystemsFixture.need(s.pose.p.getHealth()>=10&&s.pose.p.getFoodData().getFoodLevel()>=8,"native Survival safety floor reached; stop inputs without health/food repair");
-            if(!s.failure.isEmpty()||s.timedOut)return;int now=s.pose.p.server.getTickCount(),elapsed=now-s.phaseTick;
-            if(elapsed>=40){s.timedOut=true;s.failure="phase40tick live source/capture window expired; no additional pulses or fabricated history";return;}
+            if(!s.failure.isEmpty()){fail(s,new IllegalStateException(s.failure),false);return;}
+            int now=s.pose.p.server.getTickCount(),elapsed=now-s.phaseTick;
+            if(elapsed>=40){s.timedOut=true;fail(s,new IllegalStateException("phase40tick live source/capture window expired; no additional pulses or fabricated history"),false);return;}
             if(now-s.lastPulse>=5){NativeSystemsFixture.need(s.phaseUses<8&&s.uses<48,"overload finite native input budget exhausted");
-                s.pose.p.getInventory().selected=s.pose.work;NativeSystemsFixture.need(s.pose.p.getMainHandItem().isEmpty(),"foreign crank input work slot");
+                s.pose.selectEmptyWork();
                 // Normal native block-use entrypoint ONLY. This may actually deny overload use:
                 // record failure if so; never invoke crank.turn or mutate inUse/network state.
                 var result=s.pose.p.gameMode.useItemOn(s.pose.p,s.pose.level,s.pose.p.getMainHandItem(),InteractionHand.MAIN_HAND,new BlockHitResult(Vec3.atCenterOf(CRANK).add(0,.499,0),Direction.UP,CRANK,false));
@@ -120,8 +161,8 @@ public final class NativeKineticOverloadWorldProbe {
             s.matchingTicks=matches?s.matchingTicks+1:0;
             if(s.matchingTicks>=2&&!s.phaseReady){s.phaseReady=true;String key=key(s.phase);s.checks.put(key,true);Map<String,Object> row=new LinkedHashMap<>(sample);row.put("case",key);row.put("passed",true);s.observations.add(row);}
             // Never keep an earlier ready state after actual state/event divergence.
-            if(s.phaseReady&&!matches){s.checks.put(key(s.phase),false);s.phaseReady=false;s.failure="native state diverged after readiness in "+s.phase;}
-        }catch(RuntimeException failed){s.failure=failed.getClass().getName()+": "+failed.getMessage();s.phaseReady=false;if(s.checks.containsKey(key(s.phase)))s.checks.put(key(s.phase),false);}
+            if(s.phaseReady&&!matches)fail(s,new IllegalStateException("native state diverged after readiness in "+s.phase),false);
+        }catch(RuntimeException failed){fail(s,failed,false);}
     }
     private static Map<String,Object> sample(Session s){
         HandCrankBlockEntity crank=crank(s);double rpm=Math.abs(crank.getTheoreticalSpeed()),generated=Math.abs(crank.getGeneratedSpeed());
@@ -142,8 +183,9 @@ public final class NativeKineticOverloadWorldProbe {
         if(expectedEvents==1&&eventMatch){Map<String,Object> last=s.events.get(s.events.size()-1);eventMatch=Math.abs(((Number)last.get("base")).doubleValue()-base)<1e-4&&Math.abs(((Number)last.get("capacity")).doubleValue()-capacity)<1e-4&&Math.abs(((Number)last.get("loss")).doubleValue()-expectedLoss)<1e-4&&Boolean.TRUE.equals(last.get("same_native_network"));}
         Map<String,Object> out=new LinkedHashMap<>();out.put("phase",s.phase);out.put("tick",s.pose.p.server.getTickCount());out.put("members",members);out.put("native_source_generated_rpm",generated);out.put("native_source_theoretical_rpm",rpm);out.put("native_event_delta",events);out.put("expected_event_delta",expectedEvents);out.put("independent_base",base);out.put("independent_capacity",capacity);out.put("independent_raw_loss",expectedLoss);out.put("independent_inequality",arithmetic);out.put("matches",nativeState&&arithmetic&&eventMatch);return out;
     }
-    @SubscribeEvent public static void overloaded(TransmissionOverloadEvent event){Session s=session;if(s==null||s.closed||s.pose.level.getBlockEntity(CRANK)==null)return;
-        HandCrankBlockEntity crank=crank(s);if(!crank.hasNetwork()||event.getNetwork()!=crank.getOrCreateNetwork())return;
+    @SubscribeEvent public static void overloaded(TransmissionOverloadEvent event){Session s=session;if(s==null||s.closed)return;
+        if(!(s.pose.level.getBlockEntity(CRANK) instanceof HandCrankBlockEntity crank)
+                ||!crank.hasNetwork()||event.getNetwork()!=crank.getOrCreateNetwork())return;
         s.eventCount++;if(s.events.size()<8)s.events.add(Map.of("tick",s.pose.p.server.getTickCount(),"phase",s.phase,"base",event.getBaseStress(),"loss",event.getLoss(),"capacity",event.getCapacity(),"same_native_network",true,"native_source_overstressed_at_event",crank.isOverStressed()));
     }
     private static KineticBlockEntity kinetic(Session s,BlockPos q){var be=s.pose.level.getBlockEntity(q);NativeSystemsFixture.need(be instanceof KineticBlockEntity,"native kinetic BE missing "+q);return (KineticBlockEntity)be;}
@@ -153,7 +195,7 @@ public final class NativeKineticOverloadWorldProbe {
         float yaw=(float)(Math.toDegrees(Math.atan2(delta.z,delta.x))-90),pitch=(float)-Math.toDegrees(Math.atan2(delta.y,Math.sqrt(delta.x*delta.x+delta.z*delta.z)));s.pose.p.teleportTo(s.pose.level,VIEW.getX()+.5,VIEW.getY(),VIEW.getZ()+.5,yaw,pitch);}
     private static Map<String,Object> report(Session s,boolean ready){boolean all=s.checks.values().stream().allMatch(Boolean.TRUE::equals);Map<String,Object> out=new LinkedHashMap<>();
         out.put("ready",ready);out.put("passed",ready&&s.phaseReady&&!s.aborted&&s.failure.isEmpty());out.put("complete",s.closed&&!s.aborted&&all&&s.failure.isEmpty());out.put("closed",s.closed);out.put("phase",s.phase);out.put("checks",new LinkedHashMap<>(s.checks));out.put("observations",List.copyOf(s.observations));out.put("native_committed_events",List.copyOf(s.events));out.put("native_current",s.current);out.put("failure",s.failure);out.put("phase_ready",s.phaseReady);out.put("phase_window_expired",s.timedOut);out.put("candidate_binding",s.binding);
-        out.put("native_total_committed_event_count",s.eventCount);
+        out.put("native_total_committed_event_count",s.eventCount);out.put("restored_pose",s.restoredPose);out.put("cleanup_failures",s.cleanupFailures);
         out.put("server_tick",s.pose.p.server.getTickCount());out.put("phase_elapsed_ticks",s.pose.p.server.getTickCount()-s.phaseTick);out.put("critical_loads",s.critical);out.put("native_uses",s.uses);out.put("phase_native_uses",s.phaseUses);out.put("requests",s.requests);out.put("capture_target",NativeSystemsFixture.xyz(COG));out.put("camera_feet",NativeSystemsFixture.xyz(VIEW));
         out.put("budget",Map.of("actual_ticks",320,"wall_seconds",60,"requests",512,"native_crank_uses",48,"per_phase_ticks",40,"max_millstones",8,"calculation","6*40=240ticks;6*8=48nativeuses;80tick setup/mutation margin. Source windows are finite; capture while live, never extend/reset budgets."));
         out.put("independent_native_base_rates",Map.of("source_capacity_per_rpm",s.capacityRate,"source_impact_per_rpm",s.crankImpact,"shaft_impact_per_rpm",s.shaftImpact,"cog_impact_per_rpm",s.cogImpact,"millstone_impact_per_rpm",s.impactRate));

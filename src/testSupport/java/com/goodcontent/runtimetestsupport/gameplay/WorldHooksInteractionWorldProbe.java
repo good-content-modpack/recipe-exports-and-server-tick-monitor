@@ -72,6 +72,7 @@ public final class WorldHooksInteractionWorldProbe {
             "world-hooks-observe", "world-hooks-till", "world-hooks-fire", "world-hooks-tree-features",
             "world-hooks-finish", "world-hooks-abort");
     public static final BlockPos BLAST = new BlockPos(999936, 316, 999936);
+    private static final BlockPos BLAST_VIEW = BLAST.east(44);
     public static final BlockPos WITHDRAWN = new BlockPos(1000064, 316, 1000064);
     public static final BlockPos TILL = new BlockPos(1000024, 316, 999936);
     public static final BlockPos FIRE = new BlockPos(1000064, 316, 999936);
@@ -167,6 +168,8 @@ public final class WorldHooksInteractionWorldProbe {
         final List<Map<String, Object>> till = new ArrayList<>();
         final List<Map<String, Object>> fire = new ArrayList<>();
         final List<Map<String, Object>> chunkLoads = new java.util.concurrent.CopyOnWriteArrayList<>();
+        List<BlockPos> observationFooting = List.of();
+        Map<String,Object> terminalObservation;
         int sequence, actions, nextCase;
         volatile Blast blast;
         volatile String failure = "", phase = "active";
@@ -199,10 +202,19 @@ public final class WorldHooksInteractionWorldProbe {
             try {
                 if (!registered) { MinecraftForge.EVENT_BUS.register(Events.class); registered = true; }
                 List<BlockPos> support = new ArrayList<>();
-                if (session.family("tnt-buried")) { support.addAll(padSupport(session.level, BLAST, 7)); support.addAll(padSupport(session.level, WITHDRAWN, 1)); }
+                if (session.family("tnt-buried")) {
+                    support.addAll(padSupport(session.level, BLAST, 7));
+                    support.addAll(padSupport(session.level, WITHDRAWN, 1));
+                    session.observationFooting = List.copyOf(padSupport(session.level, BLAST_VIEW, 1));
+                    for (var pos : session.observationFooting) {
+                        check(session.level.getBlockState(pos).isAir(), "refusing to overwrite foreign TNT observation footing " + pos);
+                        edits.expect(pos);
+                    }
+                }
                 if (session.family("regolith")) support.addAll(padSupport(session.level, TILL, 2));
                 if (session.family("fire")) support.addAll(padSupport(session.level, FIRE, 10));
                 for (var pos : support) edits.write(pos, Blocks.GRASS_BLOCK.defaultBlockState());
+                for (var pos : session.observationFooting) edits.write(pos, Blocks.STONE.defaultBlockState());
             } catch (RuntimeException failure) { terminalFailure(session, edits.rollback(failure)); }
             return observe();
         }
@@ -212,11 +224,10 @@ public final class WorldHooksInteractionWorldProbe {
         int sequence = integer(input, "sequence");
         check(sequence > s.sequence && ++s.actions <= 512, "world-hooks replay/action budget");
         s.sequence = sequence;
-        if (s.phase.equals("failed")) return observe(); // terminal, including retries and abort
+        if (!s.phase.equals("active")) return observe(); // late requests cannot change terminal evidence
         if (action.equals("world-hooks-abort")) {
             s.cancelTill = false; s.phase = "aborted"; unregister(); return observe();
         }
-        check(s.phase.equals("active"), "world-hooks session closed");
         try {
             budget(s);
             switch (action) {
@@ -247,6 +258,14 @@ public final class WorldHooksInteractionWorldProbe {
         Session s = session;
         check(s.family("tnt-buried") && s.blast == null && index == s.nextCase && index >= 0 && index < 5, "TNT case family/order/in-flight mismatch");
         check(s.eoConfig.equals(eoConfiguration()),"effective EO configuration drift before native producer");
+        check(s.observationFooting.size() == 9 && BLAST_VIEW.distSqr(BLAST) >= 32*32
+                && BLAST_VIEW.distSqr(WITHDRAWN) >= 32*32, "bounded TNT observation pad not owned or too close");
+        for (var pos : s.observationFooting) {
+            check(s.level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) != null
+                    && s.level.getBlockState(pos) == Blocks.STONE.defaultBlockState() && s.level.getBlockEntity(pos) == null
+                    && s.level.getBlockState(pos.above()).isAir() && s.level.getBlockState(pos.above(2)).isAir(),
+                    "unsafe or changed TNT observation footing/headroom " + pos);
+        }
         check(clearNearSealedSite(s.level), "near sealed position or its drops were not cleared before ignition");
         // Every case starts with identical authored geometry. No entity budget/history/claim mutation.
         for (int x = -4; x <= 4; x++) for (int z = -4; z <= 4; z++) {
@@ -277,8 +296,8 @@ public final class WorldHooksInteractionWorldProbe {
             p.setItemInHand(InteractionHand.MAIN_HAND, previous);
             p.teleportTo(s.level, x, y, z, yaw, pitch);
         }
-        // Move the real player to a bounded safe observation point; parent fixture owns protection.
-        p.teleportTo(s.level, 999980.5, 316, 999936.5, 90, 0);
+        // The dedicated loaded pad was preflighted before any ignition or authored blast edits.
+        p.teleportTo(s.level, BLAST_VIEW.getX() + .5, BLAST_VIEW.getY(), BLAST_VIEW.getZ() + .5, 90, 0);
     }
 
     private static void tickBlast() {
@@ -623,7 +642,9 @@ public final class WorldHooksInteractionWorldProbe {
         row.put("released_uuids", b.released.stream().map(UUID::toString).toList()); return row;
     }
     private static Map<String, Object> observe() {
-        Session s = session; Map<String, Object> row = new LinkedHashMap<>();
+        Session s = session;
+        if (s.terminalObservation != null) return s.terminalObservation;
+        Map<String, Object> row = new LinkedHashMap<>();
         row.put("schema", "bc.world_hooks_native_observation.v1"); row.put("binding", s.binding);
         row.put("selected_family",s.family);row.put("complete",s.phase.equals("complete_explicit_hooks_only"));
         row.put("acceptance_scope","selected explicit family only; unselected families NOT_PERFORMED; tree/bootstrap/restart/global-engine-completion remain uncovered");
@@ -657,6 +678,7 @@ public final class WorldHooksInteractionWorldProbe {
                 "TNT entry radius/event/removal/unique release assertions, not an exhaustive explosion-engine workload/performance proof; ordinary-only release observations do not cover deferred tracker removal",
                 "no restart performed here; parent owns restart and framebuffer LLM review",
                 "trees/Malum automatic generation/bootstrap remain explicitly uncovered"));
+        if (!s.phase.equals("active")) s.terminalObservation = Map.copyOf(row);
         return row;
     }
     private static List<BlockPos> padSupport(ServerLevel level, BlockPos center, int radius) {
